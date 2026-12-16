@@ -18,6 +18,8 @@ struct ChatView: View {
     var canRead = false
     /// Read from the Vault only when something changed, never per redraw: each read decrypts the store.
     @State private var messages: [StoredMessage] = []
+    @State private var displayedHistory: ReloadKey?
+    @State private var historyUnavailable = false
     /// Which ways the next messages go (the ^ menu). Everything available, until the person changes it.
     @State private var route = ChatRoute()
     @State private var choosingRoute = false
@@ -31,6 +33,7 @@ struct ChatView: View {
     @State private var flashed: String?
     /// Long-pressed > Delete: asks once, then removes it from this phone only.
     @State private var deleting: StoredMessage?
+    @State private var deleteFailed = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var group: ChatGroup? { groups.activeGroup }
@@ -40,10 +43,22 @@ struct ChatView: View {
 
     private struct ReloadKey: Equatable { let group: UUID?, version: Int, transient: Int, unkept: Int }
 
+    private var reloadKey: ReloadKey {
+        ReloadKey(group: group?.id, version: groups.chatVersion, transient: online.transient.count, unkept: online.unkept.count)
+    }
+
+    /// Start the receipt delay only for a visible conversation whose history actually loaded.
+    private var receiptKey: ReloadKey? {
+        canRead && showsGroupChat && displayedHistory == reloadKey ? displayedHistory : nil
+    }
+
     private func reload() {
-        guard let group else { messages = []; return }
-        let stored = groups.chatMessages(groupID: group.id)
-        let fresh = (stored + (online.transient + online.unkept).filter { $0.groupID == group.id }).sorted { $0.recordedAt < $1.recordedAt }
+        guard let group else { messages = []; displayedHistory = nil; historyUnavailable = false; return }
+        let stored = try? groups.loadChatMessages(groupID: group.id)
+        historyUnavailable = stored == nil
+        displayedHistory = historyUnavailable ? nil : reloadKey
+        let fresh = ((stored ?? []) + (online.transient + online.unkept).filter { $0.groupID == group.id }).sorted { $0.recordedAt < $1.recordedAt }
+        if stored != nil, let replyingTo, !fresh.contains(where: { $0.id == replyingTo.id }) { self.replyingTo = nil }
         // Only a message added to the same conversation animates in; switching groups swaps at once.
         let added = !messages.isEmpty && fresh.count > messages.count && fresh.first?.id == messages.first?.id
         if added && !reduceMotion { withAnimation(DLMotion.move) { messages = fresh } } else { messages = fresh }
@@ -75,13 +90,13 @@ struct ChatView: View {
                              onRoute: { choosingRoute = true }, onSend: send)
             }
         }
-        .onChange(of: ReloadKey(group: group?.id, version: groups.chatVersion, transient: online.transient.count, unkept: online.unkept.count), initial: true) { reload() }
+        .onChange(of: reloadKey, initial: true) { reload() }
         .onChange(of: group?.id) { replyingTo = nil }
         // Waits a moment, so a burst of arrivals is one receipt and a glance past the tab is none.
-        .task(id: [AnyHashable(groups.chatVersion), AnyHashable(group?.id), AnyHashable(canRead && showsGroupChat)]) {
-            guard canRead, showsGroupChat, let group, let markRead else { return }
+        .task(id: receiptKey) {
+            guard let visible = receiptKey, let group, let markRead else { return }
             try? await Task.sleep(for: .seconds(2))
-            if !Task.isCancelled { markRead(group) }
+            if !Task.isCancelled, visible == receiptKey { markRead(group) }
         }
         .sheet(isPresented: $choosingRoute) { routeSheet }
         .confirmationDialog("Delete this message?", isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } }),
@@ -89,7 +104,12 @@ struct ChatView: View {
             Button("Delete", role: .destructive) { delete(m) }.accessibilityIdentifier("chat-delete-confirm")
         } message: { m in
             Text("It's removed from this phone only. Friends keep their copy."
-                 + (m.isOutgoing && m.via == "queued" ? " It hasn't gone out yet, so it won't be sent." : ""))
+                 + (m.isOutgoing && m.via == "queued" ? " A send already in progress may still finish." : ""))
+        }
+        .alert("Couldn’t delete the message", isPresented: $deleteFailed) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text("Try again. A queued message may still be sent.")
         }
     }
 
@@ -118,7 +138,11 @@ struct ChatView: View {
         ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(spacing: 0) {
-                    if messages.isEmpty {
+                    if historyUnavailable {
+                        note("Couldn’t load saved messages.")
+                        Button("Try again") { reload() }
+                            .buttonStyle(.dlSecondary).accessibilityIdentifier("chat-retry-history")
+                    } else if messages.isEmpty {
                         note("No messages yet. Say hello.")
                     }
                     ForEach(messages) { m in
@@ -158,7 +182,7 @@ struct ChatView: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
             // Red only when it will not go out; waiting for a connection is normal, so it stays quiet.
-            let stuck = m.via == "unsent" || (m.via == "queued" && !online.isOn)
+            let stuck = m.via == "unconfirmed" || m.via == "unsent" || (m.via == "queued" && !online.isOn)
             let route = detail(m)
             if !route.isEmpty {
                 Label {
@@ -236,13 +260,15 @@ struct ChatView: View {
     /// From this phone only: a kept message is erased from the sealed store (and a relay's copy is not
     /// taken in again); one shown for this session only is dropped from memory. Nothing is sent to friends.
     private func delete(_ m: StoredMessage) {
-        Haptics.tap()
-        if replyingTo?.id == m.id { replyingTo = nil }
         if online.transient.contains(where: { $0.id == m.id }) || online.unkept.contains(where: { $0.id == m.id }) {
             online.dismiss(id: m.id)
-        } else {
-            groups.deleteMessage(m)
+        } else if !groups.deleteMessage(m) {
+            deleteFailed = true
+            Haptics.warn()
+            return
         }
+        if replyingTo?.id == m.id { replyingTo = nil }
+        Haptics.tap()
     }
 
     // MARK: Replies
@@ -388,9 +414,11 @@ struct ChatView: View {
         if !m.room.isEmpty { parts.append("Room \(m.room)") }
         if m.isOutgoing {
             switch m.via {
+            case "unconfirmed": parts.append("Delivery uncertain. Check before resending.")
             case "queued": parts.append(online.isOn ? "waiting for a connection" : "not sent: online chat is off")
             case "unsent": parts.append("not sent: nothing took it. Send it again.")
             case "nearby": parts.append("sent nearby")
+            case "online" where m.relays == nil: parts.append("sending")
             case let via?:
                 // Name every route that took it: the radio, and relays with or without Tor.
                 let routes = via.split(separator: "+").compactMap { route -> String? in
@@ -470,28 +498,36 @@ enum ChatSender {
         else { return "This group's key is missing. Join it again with its phrase." }
         // Two equal messages in one 5-minute slot differ only by a 6-bit random number. 1 time in 64 it comes
         // out the same, and the second would be taken for a repeat of the first: seal again until it is new here.
-        var wire = Data()
+        var prepared: (Data, GroupModel.PendingSend)?
         for _ in 0..<8 {
             guard let frame = try? Composer.composeNearby(text: text, keys: keySet.keys, flags: flags, replyTo: replyTo, callSign: groups.callSign)
             else { return "Type a message with letters or numbers first." }
-            wire = NearbyWire.wire(frame: frame, ttl: NearbyWire.startTTL)
-            guard let sealed = Receiver.readNearby(wire: wire, trying: [keySet.keys]), groups.holds(sealed, from: keySet) else { break }
+            let wire = NearbyWire.wire(frame: frame, ttl: NearbyWire.startTTL)
+            // Every carrier drops a frame over this size, so say so before the field is cleared.
+            guard wire.count <= NearbyWire.maxBytes else {
+                return "Too long to send by chat. Shorten it by about \((wire.count - NearbyWire.maxBytes) * 100 / wire.count + 1)%."
+            }
+            guard let sealed = Receiver.readNearby(wire: wire, trying: [keySet.keys]), !groups.holds(sealed, from: keySet),
+                  let reservation = groups.trackSend(sealed, from: keySet) else { continue }
+            prepared = (wire, reservation)
+            break
         }
-        // Every carrier drops a frame over this size, so say so before the field is cleared.
-        guard wire.count <= NearbyWire.maxBytes else {
-            return "Too long to send by chat. Shorten it by about \((wire.count - NearbyWire.maxBytes) * 100 / wire.count + 1)%."
-        }
+        guard let (wire, reservation) = prepared else { return "Couldn’t send this message yet. Try again in a moment." }
         let relays = online.isOn && route.relays && !relaysAllSkipped
         let radio = route.radio && mesh.isOn
         guard radio || relays else {
+            groups.stopTracking(reservation)
             return route == ChatRoute() ? "Chat has no way to send yet. Turn on online chat or the radio in Settings."
                                         : "Nothing is chosen to send it. Tap ^ and pick the radio or relays."
         }
         let byRadio = radio && mesh.send(wire)
         // Radio only and the radio could not take it: keep the text so nothing is lost.
-        if !relays && !byRadio { return mesh.problem ?? "The radio is not connected. Tap ^ in Chat to send by relays instead." }
+        if !relays && !byRadio {
+            groups.stopTracking(reservation)
+            return mesh.problem ?? "The radio is not connected. Tap ^ in Chat to send by relays instead."
+        }
         let skipped = route.skipped
-        Task { await online.send(wire: wire, keySet: keySet, sentBy: byRadio ? "radio" : nil, useRelays: relays, skipping: skipped) }
+        Task { await online.send(wire: wire, keySet: keySet, sentBy: byRadio ? "radio" : nil, useRelays: relays, skipping: skipped, reservation: reservation) }
         return nil
     }
 }
@@ -580,8 +616,13 @@ private struct ChatComposer: View {
         .accessibilityIdentifier("chat-read-once")
     }
 
+    private var chatText: Binding<String> {
+        let id = compose.sendFieldID
+        return Binding(get: { compose.text }, set: { compose.editChatText($0, for: id) })
+    }
+
     private var messageField: some View {
-        TextField("Message", text: Bindable(compose).text, axis: .vertical)
+        TextField("Message", text: chatText, axis: .vertical)
             .focused($focused)
             .chatKeyboard()
             .chatBox()
@@ -591,6 +632,7 @@ private struct ChatComposer: View {
             .task(id: field) {
                 guard field > 0 else { return }
                 try? await Task.sleep(for: .milliseconds(100))
+                guard !Task.isCancelled else { return }
                 focused = true
             }
             .id(field)
@@ -599,6 +641,7 @@ private struct ChatComposer: View {
 
     private var sendButton: some View {
         Button {
+            guard compose.count > 0 else { return }
             problem = onSend()
             if problem != nil { Haptics.warn() } else { field += 1 }
         } label: {

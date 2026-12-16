@@ -30,6 +30,12 @@ enum Retention: String, Codable, CaseIterable, Identifiable {
     }
 
     static let standard = Retention.week
+
+    func expires(_ message: StoredMessage, at now: Date) -> Bool {
+        // "Don't keep" still keeps a message waiting to go out until it is sent or deleted.
+        guard let seconds, !(self == .off && (message.isQueued || message.via == "unconfirmed")) else { return false }
+        return now.timeIntervalSince(message.recordedAt) >= seconds
+    }
 }
 
 /// One received message as kept in the sealed store. `id` is a SHA-256 over what makes a message
@@ -65,9 +71,31 @@ struct StoredMessage: Codable, Identifiable, Equatable {
     /// Received: this phone already said it read it. Sent: the readers' tags that said so.
     var receiptSent: Bool? = nil
     var readBy: [UInt16]? = nil
+    /// Only while queued. A retry must respect the relays turned off for this send.
+    var skippedRelayIDs: Set<Data>? = nil
+
+    /// The resealed identity while publishing. The queued row retains its original ID for deletion.
+    var retryID: String? = nil
 
     var isOutgoing: Bool { outgoing == true }
+    var isQueued: Bool { isOutgoing && via == "queued" }
     var isOpenedInReceive: Bool { opened == true }
+
+    /// Match the exact URL strings used by the relay pool without copying addresses into history.
+    private static func relayID(_ address: String, groupID: UUID) -> Data {
+        Data(SHA256.hash(data: Data((groupID.uuidString + "\0" + address).utf8)))
+    }
+
+    static func exclusions(_ addresses: Set<String>, groupID: UUID) -> Set<Data>? {
+        addresses.isEmpty ? nil : Set(addresses.map { relayID($0, groupID: groupID) })
+    }
+
+    func skippedRelays(in configured: [String]) -> Set<String> {
+        guard let skippedRelayIDs else { return [] }
+        return Set(configured.compactMap { URL(string: $0)?.absoluteString }.filter {
+            skippedRelayIDs.contains(Self.relayID($0, groupID: groupID))
+        })
+    }
 
     /// The reference a reply to this message carries. Every phone holding it computes the same one.
     var reference: ReplyTo { ReplyTo(sentAt: sentAt, text: text) }
@@ -91,6 +119,29 @@ struct StoredMessage: Codable, Identifiable, Equatable {
         data.append(contentsOf: [message.salt, message.flags])
         data.append(Data(message.text.utf8))
         return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
+}
+
+/// Enough to finish a relay acknowledgement after a failed save. No message text or keys.
+struct QueuedDelivery {
+    let groupID: UUID
+    let queuedID: String
+    let queuedAt: Date
+    let sentID: String
+    let receiptRef: UInt64
+    let via: String
+    let relays: Int
+    let acceptedAt: Date
+
+    init(queued: StoredMessage, sent: ReadMessage, via: String, relays: Int, now: Date = Date()) {
+        groupID = queued.groupID
+        queuedID = queued.id
+        queuedAt = queued.recordedAt
+        sentID = StoredMessage.identity(of: sent, groupID: queued.groupID, room: queued.room)
+        receiptRef = ReadReceipt.ref(of: sent, room: queued.room)
+        self.via = via
+        self.relays = relays
+        acceptedAt = now
     }
 }
 

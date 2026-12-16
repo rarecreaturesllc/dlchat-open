@@ -76,9 +76,12 @@ final class OnlineModelTests: XCTestCase {
         XCTAssertEqual(a.groups.chatMessages(groupID: groupID).first?.via, "queued")
         // A relay becomes reachable: the queue goes out.
         a.online.setRelays([relay.url.absoluteString])
-        try await waitFor { a.groups.chatMessages(groupID: groupID).first?.via == "online" }
-        XCTAssertEqual(a.groups.chatMessages(groupID: groupID).count, 1)
-        XCTAssertEqual(a.groups.chatMessages(groupID: groupID).first?.text, "wait for me")
+        try await waitFor { a.groups.chatMessages(groupID: groupID).first?.via == "online-direct" }
+        let rows = a.groups.chatMessages(groupID: groupID)
+        XCTAssertEqual(rows.count, 1)
+        XCTAssertEqual(rows.first?.text, "wait for me")
+        XCTAssertEqual(rows.first?.via, "online-direct")
+        XCTAssertEqual(rows.first?.relays, 1)
         XCTAssertEqual(relay.storedCount, 1)
     }
 
@@ -126,7 +129,12 @@ final class OnlineModelTests: XCTestCase {
         let a = try phone(phrase, relay: relay.url), b = try phone(phrase, relay: relay.url)
         for p in [a, b] { p.online.setEnabled(true); p.online.setActive(true) }
         try await waitFor { a.online.connected == 1 && b.online.connected == 1 }
-        _ = await send("burn after reading", from: a, readOnce: true)
+        let version = a.groups.chatVersion
+        let accepted = await send("burn after reading", from: a, readOnce: true)
+        XCTAssertEqual(accepted, 1)
+        XCTAssertEqual(a.online.transient.first?.via, "online-direct")
+        XCTAssertEqual(a.online.transient.first?.relays, 1)
+        XCTAssertGreaterThan(a.groups.chatVersion, version, "the one existing bubble needs a refresh after delivery")
         try await waitFor { !b.online.transient.isEmpty }
         XCTAssertEqual(b.online.transient.first?.text, "burn after reading")
         XCTAssertTrue(b.groups.chatMessages(groupID: b.groups.groups[0].id).isEmpty)
@@ -284,9 +292,12 @@ final class OnlineModelTests: XCTestCase {
     func testReadOnceThatNothingTookSaysNotSent() async throws {
         let a = try phone(try Phrase.generate(words: 10), relay: URL(string: "ws://127.0.0.1:1")!)
         a.online.setEnabled(true); a.online.setActive(true)
+        let version = a.groups.chatVersion
         let accepted = await send("burn after reading", from: a, readOnce: true)
         XCTAssertEqual(accepted, 0)
         XCTAssertEqual(a.online.transient.map(\.via), ["unsent"])
+        XCTAssertGreaterThan(a.groups.chatVersion, version, "the existing bubble needs to show the retry instruction")
+        XCTAssertTrue(a.groups.chatMessages(groupID: a.groups.groups[0].id).isEmpty)
     }
 
     func testEachGroupHasItsOwnSocketAndAsksOnlyForItsOwnMailboxes() async throws {

@@ -30,6 +30,28 @@ final class PunctuationTests: XCTestCase {
         XCTAssertEqual(Punctuation.marks(in: "a-b ; c"), [])
     }
 
+    func testMarkOffsetsAcrossRunsAndSkippedSeparators() throws {
+        let text = "?! I’m, b12?! 3.5. zorp'q! , arrived."
+        let expected: [Punctuation.Mark] = [
+            .init(word: 0, mark: ","), .init(word: 2, mark: "?"), .init(word: 2, mark: "!"),
+            .init(word: 4, mark: "."), .init(word: 6, mark: "!"), .init(word: 6, mark: ","),
+            .init(word: 7, mark: "."),
+        ]
+        XCTAssertEqual(Punctuation.marks(in: text), expected)
+        var body = try TextCodec.encode(text)
+        body.append(Punctuation.trailer(expected))
+        XCTAssertEqual(try Punctuation.encode(text), body)
+    }
+
+    func testLongInputCountsEveryMarkBeforeApplyingTheTrailerLimit() throws {
+        let text = String(repeating: "go! ", count: 300)
+        let marks = Punctuation.marks(in: text)
+        XCTAssertEqual(marks, (0..<300).map { Punctuation.Mark(word: $0, mark: "!") })
+        let encoded = try Punctuation.encode(text)
+        let end = try TextCodec.encode(text).count
+        XCTAssertEqual(Punctuation.read(encoded, from: end, wordCount: 300), Array(marks.prefix(255)))
+    }
+
     func testTextWithoutMarksCodesExactlyAsBefore() throws {
         for text in ["meet at the bridge", "i'm 42 today", "dlwords"] {
             XCTAssertEqual(try Punctuation.encode(text), try TextCodec.encode(text))

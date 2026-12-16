@@ -11,11 +11,10 @@ final class ComposeModel {
     var text = "" {
         didSet {
             guard text != oldValue else { return }
-            // Voice typing writing the message it just sent back into the box: keep the box empty.
-            if echo.isEcho(text) {
-                text = ""
-                count = 0
-                scheduleSave()
+            // Ignore a late dictation write without erasing a newer draft. Restoring another
+            // group's matching text and editing its surrounding spaces are not dictation.
+            if !applyingDraft, echo.shouldIgnore(text, replacing: oldValue) {
+                text = oldValue
                 return
             }
             count = Composer.wordCount(text: text)
@@ -37,12 +36,15 @@ final class ComposeModel {
     /// The audio samples for the tone modem, made when the person asks to play the message as sound.
     private(set) var tone: [Float] = []
     private(set) var problem: String?
+    /// Send and Chat share a draft. Only the current field may change it.
+    private(set) var sendFieldID = UUID()
 
     @ObservationIgnored private let groups: GroupModel
     @ObservationIgnored private var loadedFor: UUID?
     @ObservationIgnored private var loaded = false
     @ObservationIgnored private var saveTask: Task<Void, Never>?
     @ObservationIgnored private var echo = SentEcho()
+    @ObservationIgnored private var applyingDraft = false
 
     init(groups: GroupModel) {
         self.groups = groups
@@ -55,6 +57,7 @@ final class ComposeModel {
     func syncGroup() {
         let id = group?.id
         guard !loaded || id != loadedFor else { return }
+        if loaded { retireField() }
         let carried = loaded && loadedFor == nil ? text : ""
         if loaded, loadedFor != nil { flush() }
         if !carried.isEmpty { try? groups.setDraft("", for: nil) }
@@ -62,8 +65,63 @@ final class ComposeModel {
         loadedFor = id
         room = ""
         let saved = groups.draft(for: id)
-        text = saved.isEmpty ? carried : saved
+        applyDraft(saved.isEmpty ? carried : saved)
         if saved.isEmpty, !carried.isEmpty { flush() }
+    }
+
+    // Restoring or formatting a draft is not a write from the keyboard.
+    private func applyDraft(_ value: String) {
+        applyingDraft = true
+        text = value
+        applyingDraft = false
+    }
+
+    /// Called when leaving a field, including a round trip back to the same group.
+    func retireField() {
+        sendFieldID = UUID()
+    }
+
+    private func acceptsInput(from fieldID: UUID) -> Bool {
+        guard sendFieldID == fieldID else { return false }
+        if !loaded { syncGroup() }
+        return loadedFor == group?.id
+    }
+
+    func editChatText(_ value: String, for fieldID: UUID) {
+        guard acceptsInput(from: fieldID) else { return }
+        text = value
+    }
+
+    /// Only the Send field dismisses on Return. Leave existing lines from Chat alone.
+    func editSendText(_ value: String, for fieldID: UUID) -> Bool {
+        guard acceptsInput(from: fieldID) else { return false }
+        let previous = text
+        text = value
+        guard value.contains(where: \.isNewline), text == value else { return false }
+
+        // Isolate the edit by removing the unchanged prefix and suffix.
+        var removed = previous[...], added = value[...]
+        while let c = removed.first, c == added.first { removed.removeFirst(); added.removeFirst() }
+        while let c = removed.last, c == added.last { removed.removeLast(); added.removeLast() }
+        guard added.contains(where: \.isNewline) else { return false }
+        if added.count == 1 {
+            applyDraft(previous) // Return alone, even with a selection.
+            return true
+        }
+
+        // Keep boundaries between pasted words and numbers without doubling spaces.
+        let edit = added.startIndex..<added.endIndex
+        var line = ""
+        var needsSpace = false
+        for i in value.indices {
+            let c = value[i]
+            if edit.contains(i), c.isNewline { needsSpace = true; continue }
+            if needsSpace, line.last?.isWhitespace == false, !c.isWhitespace { line.append(" ") }
+            line.append(c)
+            needsSpace = false
+        }
+        applyDraft(line)
+        return true
     }
 
     /// Keeps the draft (in memory) now. Used on backgrounding, where a delayed save might not run.
@@ -143,6 +201,7 @@ final class ComposeModel {
 
     /// After a post in Chat: the draft is sent, so the box empties like Chat's own Send.
     func sent() {
+        retireField()
         echo.sent(text)
         text = ""
         readOnce = false
@@ -158,8 +217,10 @@ final class ComposeModel {
     /// After a wipe: forget the text, the words and any pending save, and write nothing, so no draft
     /// reaches a fresh store.
     func discard() {
+        retireField()
         loaded = false
         loadedFor = nil
+        echo = SentEcho()
         text = ""
         saveTask?.cancel()
         words = []

@@ -268,7 +268,7 @@ struct RootView: View {
                             }, openSound: { sound in
                                 decode.clear(); decode.pendingSound = sound; mode = 1
                             }, markRead: { ReadReceipts.send(for: $0, groups: groups, online: online, mesh: mesh) },
-                            canRead: scenePhase == .active && !lock.coversApp)
+                            canRead: scenePhase == .active && !lock.coversApp && !settings)
                         }
                     }
                 } behind: {
@@ -313,7 +313,11 @@ struct RootView: View {
         .onChange(of: direct.arrivals) { _, _ in showBanner() }
         .onChange(of: online.torPort) { _, _ in direct.refresh() }
         .onChange(of: online.torOn) { _, _ in direct.refresh() }
-        .onChange(of: mode) { _, m in if m == 2 { banner = false } }
+        .onChange(of: mode) { _, m in
+            compose.retireField()
+            if m == 2 { banner = false }
+        }
+        .onChange(of: chatSelection) { if mode == 2 { compose.retireField() } }
         // Covers the main window's own content; the lock screen itself lives in `LockWindow`, above every sheet.
         .overlay { if lock.coversApp { Color.dlNight.ignoresSafeArea().accessibilityHidden(true) } }
         // Locked, or no PIN yet (first launch or an older install): either way nothing shows until a PIN is typed.
@@ -485,10 +489,17 @@ private struct SendView: View {
 
     private var off: Bool { compose.count == 0 || compose.group == nil }
 
+    private var sendText: Binding<String> {
+        let id = compose.sendFieldID
+        return Binding(get: { compose.text }, set: { value in
+            if compose.editSendText(value, for: id) { focused = false }
+        })
+    }
+
     /// Message on top, the control deck straight under it.
     private var content: some View {
         VStack(spacing: DLSpace.md) {
-            TextField("Type your message", text: Bindable(compose).text, axis: .vertical)
+            TextField("Type your message", text: sendText, axis: .vertical)
                 .accessibilityIdentifier("compose-field")
                 .focused($focused).submitLabel(.done)
                 .textInputAutocapitalization(.never).autocorrectionDisabled()
@@ -496,12 +507,6 @@ private struct SendView: View {
                 // (A box that grows, `.lineLimit(3...6)`, fails the system accessibility audit on this screen.)
                 .lineLimit(4, reservesSpace: true)
                 .dlField(focused: focused) { focused = true }
-                // The keyboard's return key closes the keyboard; a message has no line breaks to keep.
-                .onChange(of: compose.text) { _, text in
-                    guard text.contains(where: \.isNewline) else { return }
-                    compose.text = text.filter { !$0.isNewline }
-                    focused = false
-                }
             if let group = compose.group, !group.rooms.isEmpty {
                 Picker("Room", selection: Bindable(compose).room) {
                     Text("Main").tag("")

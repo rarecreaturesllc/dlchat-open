@@ -10,6 +10,13 @@ public enum WordCodec {
     /// Fewest body words: P after the tag is at least this many words long.
     public static let minimumBodyWords = 4
 
+    /// The minimum in `pad` already includes the header. Round the tag up to
+    /// whole words and count the post-tag minimum only once.
+    static func minimumFrameWords(tagBits: Int) -> Int {
+        let width = WordList.bitsPerWord
+        return minimumBodyWords + tagBits / width + (tagBits.isMultiple(of: width) ? 0 : 1)
+    }
+
     /// Random bits to append to `body` so the sealed frame (`tagBits` of tag,
     /// the 28-bit header, the body) is a whole number of words and has at
     /// least `minimumBodyWords` words after the tag. The padding is inside the

@@ -26,6 +26,67 @@ final class ChatCarryTests: XCTestCase {
         XCTAssertEqual(opened.text, TextCodec.normalize(long))
     }
 
+    func testShortRepliesTravelAsWordsAndOpenInReceive() throws {
+        for reply in ["yes", "go now"] {
+            let words = try Composer.compose(text: reply, keys: keys, sentAt: sentAt)
+            let text = try XCTUnwrap(ChatCarry.text(words: words))
+            let compact = try XCTUnwrap(ChatCarry.parse(text))
+            XCTAssertEqual(compact.words, words)
+            let end = try TextCodec.encode(compact.kind.rawValue).count
+            XCTAssertEqual(try ChatCarry.read(marker: compact.kind.rawValue, body: ChatCarry.body(compact), from: end), text)
+            let received = try chat(text)
+            let carried = try XCTUnwrap(ChatCarry.parse(received.text))
+            XCTAssertEqual(Receiver.read(words: carried.words, trying: [keys])?.text, reply)
+        }
+    }
+
+    func testEachCarrierRequiresItsOwnMinimumLength() throws {
+        let short = try Composer.composeToneFrame(text: "a", keys: keys, sentAt: sentAt)
+        let sound = try XCTUnwrap(ChatCarry.text(.sound, frame: short))
+        XCTAssertEqual(ChatCarry.parse(sound)?.words.count, 17)
+        XCTAssertEqual(try chat(sound).text, sound)
+        var words = try WordCodec.encode(short)
+        XCTAssertEqual(Receiver.read(words: words, trying: [keys], tagBits: QRTransport.tagBits)?.text, "a")
+        words[0] = "?"
+        XCTAssertEqual(Receiver.repair(words: words, trying: [keys], tagBits: QRTransport.tagBits)?.text, "a")
+        for (kind, length) in [(ChatCarry.Kind.words, 10), (.sound, 11), (.sound, 12), (.sound, 16)] {
+            let partial = try WordCodec.decode(Array(WordList.words.prefix(length)))
+            let carried = ChatCarry.Carried(kind: kind, frame: partial)
+            XCTAssertNil(ChatCarry.parse(carried.text))
+            let body = try ChatCarry.body(carried)
+            let end = try TextCodec.encode(kind.rawValue).count
+            XCTAssertNil(ChatCarry.read(marker: kind.rawValue, body: body, from: end))
+        }
+    }
+
+    func testShortWordPostsKeepTheTextAndTrailersForOlderReaders() throws {
+        let reply = ReplyTo(fingerprint: 42)
+        let sign = try XCTUnwrap(CallSign("A2"))
+        for answer in ["yes", "go now"] {
+            let words = try Composer.compose(text: answer, keys: keys, sentAt: sentAt)
+            let text = try XCTUnwrap(ChatCarry.text(words: words))
+            let bytes = try Composer.composeNearby(text: text, keys: keys, sentAt: sentAt, replyTo: reply, callSign: sign)
+            let frame = try XCTUnwrap(Modem.frame(from: bytes))
+            let opened = try XCTUnwrap(Frame.open(frame, tagBits: QRTransport.tagBits, trying: [keys]))
+            // Older builds don't recognize a compact carrier shorter than 13 words.
+            XCTAssertEqual(try TextCodec.decode(opened.body), text)
+            let received = try XCTUnwrap(Receiver.readTone(payload: bytes, trying: [keys]))
+            XCTAssertEqual(received.replyTo, reply)
+            XCTAssertEqual(received.callSign, sign)
+        }
+    }
+
+    func testThirteenWordPostsStillUseCompactStorage() throws {
+        let words = try Composer.compose(text: "then turn left", keys: keys, sentAt: sentAt)
+        XCTAssertEqual(words.count, 13)
+        let text = try XCTUnwrap(ChatCarry.text(words: words))
+        let bytes = try Composer.composeNearby(text: text, keys: keys, sentAt: sentAt)
+        let frame = try XCTUnwrap(Modem.frame(from: bytes))
+        let opened = try XCTUnwrap(Frame.open(frame, tagBits: QRTransport.tagBits, trying: [keys]))
+        XCTAssertEqual(try TextCodec.decode(opened.body), ChatCarry.Kind.words.rawValue)
+        XCTAssertEqual(Receiver.readTone(payload: bytes, trying: [keys])?.text, text)
+    }
+
     func testSoundRoundTripThroughChatAndOpensAsHeardTones() throws {
         let frame = try Composer.composeToneFrame(text: long, keys: keys, sentAt: sentAt, flags: 2)
         let text = try XCTUnwrap(ChatCarry.text(.sound, frame: frame))

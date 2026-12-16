@@ -34,9 +34,9 @@ public enum TimeNote: Equatable {
 /// Turns the words a listener typed into a message. Word entry, suggestions and the
 /// give-up states live here so they can be tested without the UI.
 public enum Receiver {
-    /// Fewest words a voice message can have (tag, header, four body words).
+    /// Fewest words a voice message can have, including the tag.
     public static var minimumWords: Int {
-        (Composer.voiceTagBits + WordCodec.minimumBodyWords * WordList.bitsPerWord + Frame.headerBits) / WordList.bitsPerWord
+        WordCodec.minimumFrameWords(tagBits: Composer.voiceTagBits)
     }
 
     /// Words that start with what has been typed, in list order.
@@ -56,7 +56,7 @@ public enum Receiver {
     public static func read(
         words: [String], trying keys: [Keys], tagBits: Int = Composer.voiceTagBits
     ) -> ReadMessage? {
-        guard words.count >= minimumWords, gapCount(in: words) == 0,
+        guard words.count >= WordCodec.minimumFrameWords(tagBits: tagBits), gapCount(in: words) == 0,
               let frame = try? WordCodec.decode(words),
               let opened = Frame.open(frame, tagBits: tagBits, trying: keys)
         else { return nil }
@@ -68,7 +68,7 @@ public enum Receiver {
     public static func repair(
         words: [String], trying keys: [Keys], tagBits: Int = Composer.voiceTagBits
     ) -> ReadMessage? {
-        guard words.count >= minimumWords,
+        guard words.count >= WordCodec.minimumFrameWords(tagBits: tagBits),
               let found = Repair.search(words: words, tagBits: tagBits, trying: keys)
         else { return nil }
         return message(from: found.opened, repair: found)

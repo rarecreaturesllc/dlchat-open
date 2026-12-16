@@ -19,7 +19,7 @@ final class GroupModel {
     private(set) var wipeFailed = false
     /// Counts finished wipes, so screens left open behind the lock can close.
     private(set) var wipes = 0
-    /// Bumped when a chat message is stored, so the chat screen reloads.
+    /// Bumped when saved history or a read-once delivery status changes, so Chat reloads.
     var chatVersion = 0
     private(set) var activeID: UUID?
     /// Groups this phone has read receipts on for (cached: each store read decrypts the file).
@@ -36,6 +36,32 @@ final class GroupModel {
     /// The key sets for `groups` as last read, see `keySets()`. Dropped on every `reload()`, so on a wipe too.
     @ObservationIgnored private var keySetCache: (groups: [ChatGroup], sets: [KeySet])?
 
+    /// A settings purge can remove the provisional row while the send is awaiting a result.
+    /// Distinguish it from an explicit Delete. A failed save holds only the already sealed
+    /// frame and delivery metadata, never another copy of the text or a group key.
+    final class PendingSend {
+        fileprivate let id: String
+        fileprivate let groupID: UUID
+        fileprivate let receiptRef: UInt64
+        fileprivate let startedAt = Date()
+        fileprivate(set) var purged = false
+        fileprivate struct Result {
+            let wire: Data
+            let via: String
+            let relays: Int?
+            let skippedRelayIDs: Set<Data>?
+        }
+        fileprivate var result: Result?
+        fileprivate init(id: String, groupID: UUID, receiptRef: UInt64) {
+            self.id = id
+            self.groupID = groupID
+            self.receiptRef = receiptRef
+        }
+    }
+    @ObservationIgnored private var pendingSends: [String: PendingSend] = [:]
+
+    @ObservationIgnored private var recovering = true
+
     init(vault: Vault = Vault()) {
         self.vault = vault
         book = GroupBook(vault: vault)
@@ -48,6 +74,7 @@ final class GroupModel {
     /// reset any screen state that holds plaintext before calling this.
     @discardableResult
     func wipeEverything() -> Bool {
+        cancelPendingSends()
         book.dropCache()
         do {
             try vault.wipe()
@@ -65,8 +92,13 @@ final class GroupModel {
     func reload() {
         keySetCache = nil
         do {
+            if recovering {
+                try book.discardUnconfirmedWhenHistoryOff()
+                recovering = false
+            }
             groups = try book.groups()
             activeID = try book.activeGroupID()
+            retention = try book.retention()
             callSign = try book.callSign()
             receiptGroups = try book.receiptGroups()
             loadFailed = false
@@ -133,12 +165,21 @@ final class GroupModel {
     @discardableResult
     func remove(_ group: ChatGroup) -> Bool {
         defer { reload() }
-        do { try book.removeGroup(group); drafts[group.id] = nil; return true } catch { return false }
+        do {
+            try book.removeGroup(group)
+            drafts[group.id] = nil
+            pendingSends = pendingSends.filter { $0.value.groupID != group.id }
+            return true
+        } catch { return false }
     }
 
-    func deleteMessage(_ message: StoredMessage) {
-        try? book.deleteMessage(id: message.id)
+    @discardableResult
+    func deleteMessage(_ message: StoredMessage) -> Bool {
+        do { try book.deleteMessage(id: message.id) }
+        catch { return false }
+        pendingSends[message.id] = nil
         chatVersion += 1  // Chat reloads, so a bubble deleted there disappears at once
+        return true
     }
 
     func phrase(of group: ChatGroup) -> String? { (try? book.phraseText(for: group)) ?? nil }
@@ -169,11 +210,26 @@ final class GroupModel {
         callSign = value
     }
 
-    func loadRetention() { retention = (try? book.retention()) ?? .standard }
+    @discardableResult
+    func loadRetention() -> Bool {
+        guard let saved = try? book.retention() else { return false }
+        retention = saved
+        return true
+    }
 
-    func setRetention(_ value: Retention) {
-        try? book.setRetention(value)
+    @discardableResult
+    func setRetention(_ value: Retention) -> Bool {
+        do { try book.setRetention(value) }
+        catch { return false }
+        if value == .off {
+            for send in pendingSends.values {
+                send.purged = true
+                if let result = send.result, result.via != "queued" { stopTracking(send) }
+            }
+        }
         retention = value
+        chatVersion += 1  // A shorter period may have removed messages from the open chat.
+        return true
     }
 
     /// `opened`: decrypted in Receive. Only its fingerprint is kept (for "Already received"), never its words.
@@ -203,19 +259,23 @@ final class GroupModel {
         return result
     }
 
-    /// True when the store already holds a message with this identity (same 5-minute slot, salt, flags and text).
+    /// A new send must not take an in-flight, stored or recently deleted identity.
     func holds(_ message: ReadMessage, from keySet: KeySet) -> Bool {
         let id = StoredMessage.identity(of: message, groupID: keySet.groupID, room: keySet.room)
-        return ((try? book.messages(groupID: keySet.groupID)) ?? []).contains { $0.id == id }
+        return pendingSends[id] != nil || (try? book.canReplace(nil, withID: id)) != true
+    }
+
+    func isPendingSend(_ message: ReadMessage, from keySet: KeySet) -> Bool {
+        !pendingSends.isEmpty && pendingSends[StoredMessage.identity(of: message, groupID: keySet.groupID, room: keySet.room)] != nil
     }
 
     /// Deleted, purged or already read once: a relay's copy is not shown again.
-    func isForgotten(_ message: ReadMessage, from keySet: KeySet) -> Bool {
-        (try? book.isForgotten(id: StoredMessage.identity(of: message, groupID: keySet.groupID, room: keySet.room))) ?? false
+    func isForgotten(_ message: ReadMessage, from keySet: KeySet) throws -> Bool {
+        try book.isForgotten(id: StoredMessage.identity(of: message, groupID: keySet.groupID, room: keySet.room))
     }
 
-    func forget(_ message: ReadMessage, from keySet: KeySet) {
-        try? book.forget(id: StoredMessage.identity(of: message, groupID: keySet.groupID, room: keySet.room))
+    func forget(_ message: ReadMessage, from keySet: KeySet) throws {
+        try book.forget(id: StoredMessage.identity(of: message, groupID: keySet.groupID, room: keySet.room))
     }
 
     /// Received chat messages only (export); sent ones live in the chat, and Receive keeps no words.
@@ -226,13 +286,113 @@ final class GroupModel {
     /// Sent and received by chat for one group, oldest first. Messages decrypted in Receive are left out:
     /// their words never show in Chat.
     func chatMessages(groupID: UUID) -> [StoredMessage] {
-        ((try? book.messages(groupID: groupID)) ?? []).filter { !$0.isOpenedInReceive }.sorted { $0.recordedAt < $1.recordedAt }
+        (try? loadChatMessages(groupID: groupID)) ?? []
     }
 
+    /// A failed read must not be mistaken for a confirmed deletion of a reply target.
+    func loadChatMessages(groupID: UUID) throws -> [StoredMessage] {
+        try book.messages(groupID: groupID).filter { !$0.isOpenedInReceive }.sorted { $0.recordedAt < $1.recordedAt }
+    }
+
+    func trackSend(_ message: ReadMessage, from keySet: KeySet) -> PendingSend? {
+        trackSend(message, groupID: keySet.groupID, room: keySet.room)
+    }
+
+    func trackSend(_ message: ReadMessage, groupID: UUID, room: String) -> PendingSend? {
+        let id = StoredMessage.identity(of: message, groupID: groupID, room: room)
+        guard pendingSends[id] == nil else { return nil }
+        let send = PendingSend(id: id, groupID: groupID, receiptRef: ReadReceipt.ref(of: message, room: room))
+        pendingSends[send.id] = send
+        return send
+    }
+
+    func isCurrent(_ send: PendingSend) -> Bool { pendingSends[send.id] === send }
+
+    func stopTracking(_ send: PendingSend) {
+        if isCurrent(send) { pendingSends[send.id] = nil }
+    }
+
+    func cancelPendingSends() { pendingSends.removeAll() }
+
+    /// The provisional row can be missing while the phone is locked. The final write also
+    /// handles that case, so a failed provisional write need not be retried on its own.
     func recordSent(_ message: ReadMessage, from keySet: KeySet, via: String, relays: Int?) {
-        guard let group = groups.first(where: { $0.id == keySet.groupID }) else { return }
-        try? book.recordSent(message, group: group, room: keySet.room, via: via, relays: relays)
+        guard let group = groups.first(where: { $0.id == keySet.groupID }),
+              (try? book.recordSent(message, group: group, room: keySet.room, via: via, relays: relays)) != nil else { return }
         chatVersion += 1
+    }
+
+    func settleSend(_ send: PendingSend, message: ReadMessage, from keySet: KeySet, wire: Data,
+                    via: String, relays: Int?, skipping: Set<String>, canSave: Bool) {
+        guard isCurrent(send) else { return }
+        guard !message.readOnce, keySet.groupID == send.groupID else { stopTracking(send); return }
+        guard !send.purged || via == "queued" else { stopTracking(send); return }
+        send.result = PendingSend.Result(wire: wire, via: via, relays: relays,
+            skippedRelayIDs: via == "queued" ? StoredMessage.exclusions(skipping, groupID: send.groupID) : nil)
+        if canSave { saveResult(send, message: message, from: keySet) }
+    }
+
+    @discardableResult
+    private func saveResult(_ send: PendingSend, message: ReadMessage, from keySet: KeySet) -> Bool {
+        guard let result = send.result, let group = groups.first(where: { $0.id == send.groupID }) else { return false }
+        do {
+            try book.recordSent(message, group: group, room: keySet.room, via: result.via, relays: result.relays,
+                                finishing: true, skippedRelayIDs: result.skippedRelayIDs, afterPurge: send.purged,
+                                startedAt: send.startedAt)
+        } catch { return false }
+        stopTracking(send)
+        chatVersion += 1
+        return true
+    }
+
+    /// Retry the local write, never the publish. Reopen only with this group's current keys.
+    func retryPendingSends() -> Bool {
+        guard !pendingSends.isEmpty else { return true }
+        if loadFailed { reload() }
+        guard !loadFailed else { return false }
+        for send in pendingSends.values.filter({ $0.result != nil }).sorted(by: { $0.startedAt < $1.startedAt }) {
+            guard groups.contains(where: { $0.id == send.groupID }) else { stopTracking(send); continue }
+            let sets = keySets().filter { $0.groupID == send.groupID }
+            guard let result = send.result, let message = Receiver.readNearby(wire: result.wire, trying: sets.map(\.keys)) else { continue }
+            let keySet = sets[message.keysIndex]
+            guard StoredMessage.identity(of: message, groupID: send.groupID, room: keySet.room) == send.id else { continue }
+            guard saveResult(send, message: message, from: keySet) else { return false }
+        }
+        return true
+    }
+
+    func queuedMessages(groupID: UUID) -> [StoredMessage] {
+        (try? book.queuedMessages(groupID: groupID)) ?? []
+    }
+
+    /// Match ChatSender's bounded retries for repeated text. If every identity is taken,
+    /// leave this item queued instead of letting a duplicate hide a different message.
+    func queuedWire(for row: StoredMessage) -> (wire: Data, message: ReadMessage, keys: Keys)? {
+        guard (try? book.isQueued(row)) == true,
+              let keySet = keySets().first(where: { $0.groupID == row.groupID && $0.room == row.room }) else { return nil }
+        for _ in 0..<8 {
+            guard let frame = try? Composer.composeNearby(text: row.text, keys: keySet.keys, sentAt: row.sentAt,
+                                                         flags: row.duress ? 1 : 0, replyTo: row.replyTo.map(ReplyTo.init(fingerprint:)),
+                                                         callSign: callSign) else { return nil }
+            let wire = NearbyWire.wire(frame: frame, ttl: 0)
+            guard let message = Receiver.readNearby(wire: wire, trying: [keySet.keys]) else { return nil }
+            let id = StoredMessage.identity(of: message, groupID: row.groupID, room: row.room)
+            guard pendingSends[id] == nil else { continue }
+            guard let available = try? book.canReplace(row, withID: id) else { return nil }
+            if available { return (wire, message, keySet.keys) }
+        }
+        return nil
+    }
+
+    func claimRetry(_ row: StoredMessage, sent: ReadMessage) -> Bool {
+        let id = StoredMessage.identity(of: sent, groupID: row.groupID, room: row.room)
+        return (try? book.claimRetry(row, sentID: id)) == true
+    }
+
+    func finishQueued(_ delivery: QueuedDelivery) throws -> StoredMessage? {
+        let unkept = try book.finishQueued(delivery)
+        chatVersion += 1
+        return unkept
     }
 
     // MARK: Read receipts
@@ -257,12 +417,19 @@ final class GroupModel {
         keySets().filter { $0.room.isEmpty }.map { ($0.groupID, $0.keys.receiptKeys) }
     }
 
-    func applyReceipt(_ receipt: ReadReceipt.Opened, groupID: UUID) {
-        if (try? book.applyReceipt(groupID: groupID, reader: receipt.reader, refs: receipt.refs)) == true { chatVersion += 1 }
+    /// False asks the caller to hold the sealed receipt until delivery settles or the app returns.
+    func applyReceipt(_ receipt: ReadReceipt.Opened, groupID: UUID) -> Bool {
+        guard !pendingSends.values.contains(where: { $0.groupID == groupID && receipt.refs.contains($0.receiptRef) }),
+              let changed = try? book.applyReceipt(groupID: groupID, reader: receipt.reader, refs: receipt.refs)
+        else { return false }
+        if changed { chatVersion += 1 }
+        return true
     }
 
     /// Drops what has outlived the retention period. Called at launch, on returning to the app, and on each record.
-    func purgeExpired() { _ = try? book.purgeExpired() }
+    func purgeExpired() {
+        if let removed = try? book.purgeExpired(), removed > 0 { chatVersion += 1 }
+    }
 
     func save(name: String, prepared: PreparedGroup) throws {
         try book.add(name: name, prepared: prepared)

@@ -6,7 +6,7 @@ import Foundation
 struct SentEcho {
     private var text = ""
     private var at = Date.distantPast
-    /// Long enough for dictation to finish and write back; far too short to type the message again.
+    /// A short window for the keyboard to finish writing back.
     static let window: TimeInterval = 3
 
     mutating func sent(_ text: String, now: Date = .now) {
@@ -17,5 +17,38 @@ struct SentEcho {
     func isEcho(_ text: String, now: Date = .now) -> Bool {
         !self.text.isEmpty && now.timeIntervalSince(at) < Self.window
             && text.trimmingCharacters(in: .whitespacesAndNewlines) == self.text
+    }
+
+    /// Reject a replacement, but keep incremental edits. After sending "yes",
+    /// typing "yesterday" reaches "yes" again on the third keystroke.
+    func shouldIgnore(_ value: String, replacing previous: String) -> Bool {
+        guard isEcho(value) else { return false }
+        let old = previous.trimmingCharacters(in: .whitespacesAndNewlines)
+        if old.isEmpty { return true }
+        // Compare the raw edit. "gate " to "gate 1" adds one character,
+        // while "sen" to "sent " is a replacement, not a keystroke.
+        return old != text && previous != value.dropLast() && previous.dropLast() != value
+    }
+}
+
+/// Direct and Mesh replace their text field after sending. A late write from
+/// the old field must not replace the new draft, even if the keyboard revised it.
+struct ChatDraft {
+    private(set) var text = ""
+    private(set) var field = 0
+    private var echo = SentEcho()
+
+    subscript(field id: Int) -> String {
+        get { id == field ? text : "" }
+        set {
+            guard id == field, !echo.shouldIgnore(newValue, replacing: text) else { return }
+            text = newValue
+        }
+    }
+
+    mutating func sent() {
+        echo.sent(text)
+        text = ""
+        field += 1
     }
 }

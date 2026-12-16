@@ -28,6 +28,8 @@ public enum Punctuation {
         let scalars = Array(text.lowercased().unicodeScalars)
         var result: [Mark] = []
         var pending: [Character] = []
+        var words = 0
+        var start = 0
         for (i, scalar) in scalars.enumerated() {
             let ch = Character(scalar)
             guard symbols.contains(ch) else { pending = []; continue }
@@ -35,10 +37,12 @@ public enum Punctuation {
             let next = i + 1 < scalars.count ? scalars[i + 1] : nil
             guard next.map(isWordChar) != true else { pending = []; continue }
             guard next.map({ symbols.contains(Character($0)) }) != true else { continue }
-            // The words before this mark are the text's first words, so their count places it.
-            var prefix = String.UnicodeScalarView()
-            prefix.append(contentsOf: scalars[..<i])
-            let words = TextCodec.runCount(in: String(prefix))
+            // Every mark ends a codec run. Count only the text since the last
+            // accepted mark so a long message doesn't rescan every prefix.
+            var segment = String.UnicodeScalarView()
+            segment.append(contentsOf: scalars[start..<i])
+            words += TextCodec.runCount(in: String(segment))
+            start = i + 1
             if words > 0 { result += pending.map { Mark(word: words - 1, mark: $0) } }
             pending = []
         }

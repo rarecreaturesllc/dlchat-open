@@ -286,8 +286,8 @@ struct ButtonPair<A: View, B: View>: View {
 /// cannot be undone, so it asks first.
 struct RetentionPicker: View {
     let groups: GroupModel
-    var changed: () -> Void = {}
     @State private var pending: Retention?
+    @State private var saveFailed = false
 
     private func isShorter(_ new: Retention) -> Bool {
         let old = groups.retention.seconds ?? .infinity
@@ -302,16 +302,25 @@ struct RetentionPicker: View {
         .confirmationDialog("Keep messages for \(pending?.title ?? "")?", isPresented: Binding(get: { pending != nil }, set: { if !$0 { pending = nil } }), titleVisibility: .visible) {
             Button("Erase older messages", role: .destructive) {
                 Haptics.tap()
-                if let pending { groups.setRetention(pending); changed() }
+                if let pending { save(pending) }
                 pending = nil
             }
         } message: {
             Text("Messages older than this are erased now. This cannot be undone.")
         }
+        .alert("Couldn’t change message history", isPresented: $saveFailed) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text("Your previous setting still applies. Try again.")
+        }
+    }
+
+    private func save(_ value: Retention) {
+        if !groups.setRetention(value) { saveFailed = true }
     }
 
     private func choose(_ new: Retention) {
-        if isShorter(new) { pending = new } else { groups.setRetention(new); changed() }
+        if isShorter(new) { pending = new } else { save(new) }
     }
 }
 

@@ -6,13 +6,10 @@ import UIKit
 struct DirectChatView: View {
     let direct: DirectModel
     let contactID: UUID
-    @State private var text = ""
+    @State private var draft = ChatDraft()
     @State private var problem: String?
     @State private var details = false
     @FocusState private var focused: Bool
-    /// A new box after each send, and the sent text kept out of it: voice typing writes it back.
-    @State private var field = 0
-    @State private var echo = SentEcho()
 
     var body: some View {
         VStack(spacing: 0) {
@@ -114,23 +111,21 @@ struct DirectChatView: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
             HStack(alignment: .bottom, spacing: DLSpace.xs) {
-                TextField("Message", text: $text, axis: .vertical)
+                TextField("Message", text: $draft[field: draft.field], axis: .vertical)
                     .focused($focused)
                     .chatKeyboard()
                     .chatBox()
                     .padding(.leading, 12)
                     .accessibilityIdentifier("direct-field")
                     // Focus moves to the new box once it is there, so the keyboard stays up for the next message.
-                    .task(id: field) {
-                        guard field > 0 else { return }
+                    .task(id: draft.field) {
+                        guard draft.field > 0 else { return }
                         try? await Task.sleep(for: .milliseconds(100))
+                        guard !Task.isCancelled else { return }
                         focused = true
                     }
-                    .id(field)
-                    .onChange(of: text) {
-                        problem = nil
-                        if echo.isEcho(text) { text = "" }
-                    }
+                    .id(draft.field)
+                    .onChange(of: draft.text) { problem = nil }
                 Button { send() } label: {
                     Image(systemName: "arrow.up").font(.dl(.title3, .bold)).foregroundStyle(Color.dlNight)
                         .frame(width: DLSize.control, height: DLSize.control)
@@ -149,15 +144,14 @@ struct DirectChatView: View {
         .padding(.horizontal, DLSpace.md).padding(.vertical, DLSpace.xs)
     }
 
-    private var isEmpty: Bool { text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    private var isEmpty: Bool { draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
 
     private func send() {
+        guard !isEmpty else { return }
         do {
-            try direct.send(text, to: contactID)
-            echo.sent(text)
-            text = ""
+            try direct.send(draft.text, to: contactID)
+            draft.sent()
             problem = nil
-            field += 1
             Haptics.tap()
         } catch DirectError.tooLarge {
             problem = "That message is too long. Split it in two."

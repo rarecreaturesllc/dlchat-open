@@ -158,7 +158,6 @@ final class GroupBook {
         file.purge(now: now)
         var changed = file.messages.count != before
         let id = StoredMessage.identity(of: message, groupID: group.id, room: room)
-        defer { if changed, file.retention != .off { try? saveStore(file) } }
         if let i = file.messages.firstIndex(where: { $0.id == id }) {
             // Relays hand every recent message over again at each launch. That is not the person hearing it
             // again, so it is not counted, and the whole store is not rewritten for it.
@@ -173,15 +172,17 @@ final class GroupBook {
                 file.messages[i].receiptRef = ReadReceipt.ref(of: message, room: room)
                 changed = true
             }
+            // A failed promotion from Receive to Chat must be retried too.
+            if changed, file.retention != .off { try saveStore(file) }
             return .repeated(firstHeard: file.messages[i].recordedAt)
         }
         guard file.retention != .off else { return .new }
-        changed = true
         file.messages.append(StoredMessage(
             id: id, groupID: group.id, room: room.lowercased(), text: opened ? "" : message.text, sentAt: message.sentAt,
             recordedAt: now, repairedWord: message.repair?.replacement, duress: message.duress, timesHeard: 1,
             opened: opened ? true : nil, callSign: message.callSign, replyTo: message.replyTo?.fingerprint,
             receiptRef: chat && !opened ? ReadReceipt.ref(of: message, room: room) : nil))
+        try saveStore(file)
         return .new
     }
 
@@ -201,25 +202,143 @@ final class GroupBook {
 
     /// Keeps a message this phone sent, for the chat. Its id is the same identity a received copy
     /// would get, so our own message echoed back by a relay is recognised, not shown twice.
-    func recordSent(_ message: ReadMessage, group: ChatGroup, room: String, via: String, relays: Int?, now: Date = Date()) throws {
+    func recordSent(_ message: ReadMessage, group: ChatGroup, room: String, via: String, relays: Int?,
+                    finishing: Bool = false, skippedRelayIDs: Set<Data>? = nil, afterPurge: Bool = false,
+                    startedAt: Date? = nil, now: Date = Date()) throws {
         var file = try loadForChange()
+        let before = file.messages.count
         file.purge(now: now)
+        func savePurge() throws {
+            if file.messages.count != before { try saveStore(file) }
+        }
         // With retention off a sent message is not kept, except one still waiting to go out: dropping it would lose it.
-        guard file.retention != .off || via == "queued" else { return }
+        guard file.retention != .off || via == "queued" else { return try savePurge() }
         let id = StoredMessage.identity(of: message, groupID: group.id, room: room)
         if let i = file.messages.firstIndex(where: { $0.id == id }) {
+            // A late delivery result belongs only to a send still in progress.
+            guard !finishing || (file.messages[i].isOutgoing && file.messages[i].via == "online" && file.messages[i].relays == nil)
+            else { return try savePurge() }
             file.messages[i].outgoing = true
             file.messages[i].via = via
             file.messages[i].relays = relays
             file.messages[i].receiptRef = ReadReceipt.ref(of: message, room: room)
+            file.messages[i].skippedRelayIDs = via == "queued" ? skippedRelayIDs : nil
         } else {
-            file.messages.append(StoredMessage(
+            // Retry an initial failed save, but never recreate a deleted or expired message.
+            guard !finishing || file.forgotten[id] == nil || (afterPurge && via == "queued") else { return try savePurge() }
+            let row = StoredMessage(
                 id: id, groupID: group.id, room: room.lowercased(), text: message.text, sentAt: message.sentAt,
-                recordedAt: now, repairedWord: nil, duress: message.duress, timesHeard: 1,
+                recordedAt: startedAt ?? now, repairedWord: nil, duress: message.duress, timesHeard: 1,
                 outgoing: true, via: via, relays: relays, replyTo: message.replyTo?.fingerprint,
-                receiptRef: ReadReceipt.ref(of: message, room: room)))
+                receiptRef: ReadReceipt.ref(of: message, room: room), skippedRelayIDs: via == "queued" ? skippedRelayIDs : nil)
+            guard !file.retention.expires(row, at: now) else { return try savePurge() }
+            file.messages.append(row)
         }
         try saveStore(file)
+    }
+
+    /// Relay connections check even when nothing is waiting. Sort only queued rows, oldest first.
+    func queuedMessages(groupID: UUID) throws -> [StoredMessage] {
+        try loadStore().messages
+            .filter { $0.isQueued && !$0.isOpenedInReceive && $0.groupID == groupID }
+            .sorted { $0.recordedAt < $1.recordedAt }
+    }
+
+    /// A previous publish may have suspended while the person deleted the next message.
+    func isQueued(_ row: StoredMessage, now: Date = Date()) throws -> Bool {
+        let file = try loadStore()
+        return !file.retention.expires(row, at: now) && file.messages.contains {
+            $0.id == row.id && $0.recordedAt == row.recordedAt && $0.isQueued
+        }
+    }
+
+    /// A new seal can repeat an existing or deleted identity. Only a retry can reuse its own row.
+    func canReplace(_ queued: StoredMessage?, withID id: String, now: Date = Date()) throws -> Bool {
+        let file = try loadStore()
+        guard (file.forgotten[id] ?? .distantPast) <= now else { return false }
+        return id == queued?.id || !file.messages.contains { $0.id == id || $0.retryID == id }
+    }
+
+    /// Commit a hold before network I/O. Only an explicit unsuccessful result releases it.
+    func claimRetry(_ row: StoredMessage, sentID: String, now: Date = Date()) throws -> Bool {
+        var file = try loadForChange()
+        guard let i = file.messages.firstIndex(where: {
+            $0.id == row.id && $0.recordedAt == row.recordedAt && $0.isQueued
+        }), !file.retention.expires(file.messages[i], at: now),
+        (file.forgotten[sentID] ?? .distantPast) <= now,
+        !file.messages.contains(where: { ($0.id == sentID && sentID != row.id) || $0.retryID == sentID })
+        else { return false }
+        file.messages[i].via = "unconfirmed"
+        file.messages[i].retryID = sentID
+        try saveStore(file)
+        return true
+    }
+
+    /// An interrupted retry cannot safely be sent again. Respect disabled history on restart.
+    func discardUnconfirmedWhenHistoryOff() throws {
+        let snapshot = try loadStore()
+        guard snapshot.retention == .off, snapshot.messages.contains(where: { $0.via == "unconfirmed" }) else { return }
+        var file = try loadForChange()
+        guard file.retention == .off else { return }
+        for row in file.messages where row.via == "unconfirmed" {
+            let until = Date().addingTimeInterval(StoreFile.forgetFor)
+            file.forgotten[row.id] = until
+            if let id = row.retryID { file.forgotten[id] = until }
+        }
+        file.messages.removeAll { $0.via == "unconfirmed" }
+        try saveStore(file)
+    }
+
+    /// Replace a waiting row in one write, only if it is still there. With "Don't keep" return
+    /// the session-only bubble after the write succeeds. A retry never adds a second copy.
+    func finishQueued(_ delivery: QueuedDelivery, now: Date = Date()) throws -> StoredMessage? {
+        var file = try loadForChange()
+        let before = file.messages.count
+        file.purge(now: now)
+        guard let i = file.messages.firstIndex(where: {
+            $0.id == delivery.queuedID && $0.recordedAt == delivery.queuedAt &&
+                ($0.isQueued || ($0.via == "unconfirmed" && $0.retryID == delivery.sentID))
+        }) else {
+            // A deletion or expiry during publish must cover the newly sealed echo as well.
+            var changed = file.messages.count != before
+            if let until = file.forgotten[delivery.queuedID], file.forgotten[delivery.sentID] == nil,
+               !file.messages.contains(where: { $0.id == delivery.sentID }) {
+                file.forgotten[delivery.sentID] = until
+                changed = true
+            }
+            if changed { try saveStore(file) }
+            return nil
+        }
+        if delivery.relays == 0 {
+            guard file.messages[i].via == "unconfirmed" else { return nil }
+            file.messages[i].via = "queued"
+            file.messages[i].retryID = nil
+            try saveStore(file)
+            return nil
+        }
+        var row = file.messages.remove(at: i)
+        row.retryID = nil
+        let keep = file.retention != .off
+        // A different row could have taken the new identity during the await. Preserve both
+        // local rows in that case. The receipt reference always follows the sent frame.
+        let taken = file.messages.contains { $0.id == delivery.sentID }
+        if !keep || (!taken && row.id != delivery.sentID) {
+            file.forgotten[row.id] = now.addingTimeInterval(StoreFile.forgetFor)
+        }
+        if !taken { row.id = delivery.sentID }
+        row.recordedAt = delivery.acceptedAt
+        row.via = delivery.via
+        row.relays = delivery.relays
+        row.skippedRelayIDs = nil
+        row.receiptRef = delivery.receiptRef
+        if keep {
+            file.messages.append(row)
+        } else {
+            file.forgotten[row.id] = now.addingTimeInterval(StoreFile.forgetFor)
+            row.id = UUID().uuidString
+        }
+        try saveStore(file)
+        return keep ? nil : row
     }
 
     /// Newest first. A nil room means every room of the group.
@@ -232,6 +351,9 @@ final class GroupBook {
     func deleteMessage(id: String, now: Date = Date()) throws {
         var file = try loadForChange()
         let before = file.messages.count
+        if let retry = file.messages.first(where: { $0.id == id })?.retryID {
+            file.forgotten[retry] = now.addingTimeInterval(StoreFile.forgetFor)
+        }
         file.messages.removeAll { $0.id == id }
         guard file.messages.count != before else { return }
         file.forgotten[id] = now.addingTimeInterval(StoreFile.forgetFor)
@@ -241,7 +363,9 @@ final class GroupBook {
     /// A message deleted, purged or read once: relays still hold a sealed copy for up to
     /// `Online.lifetime`, and it must not come back as new after a relaunch.
     func isForgotten(id: String, now: Date = Date()) throws -> Bool {
-        guard let until = try loadStore().forgotten[id] else { return false }
+        let file = try loadStore()
+        if file.messages.contains(where: { $0.retryID == id }) { return true }
+        guard let until = file.forgotten[id] else { return false }
         return until > now
     }
 
@@ -406,13 +530,14 @@ final class GroupBook {
 
         mutating func purge(now: Date) {
             forgotten = forgotten.filter { $0.value > now }
-            guard let keep = retention.seconds else { return }
-            // With "Don't keep", a sent message still waiting for a connection stays until it has gone out
-            // (or is deleted by hand): purging it would lose it without a word.
-            let due: (StoredMessage) -> Bool = {
-                now.timeIntervalSince($0.recordedAt) >= keep && !(keep == 0 && $0.outgoing == true && $0.via == "queued")
+            let period = retention
+            guard period != .forever else { return }
+            let due: (StoredMessage) -> Bool = { period.expires($0, at: now) }
+            for m in messages where due(m) {
+                let until = now.addingTimeInterval(Self.forgetFor)
+                forgotten[m.id] = until
+                if let retry = m.retryID { forgotten[retry] = until }
             }
-            for m in messages where due(m) { forgotten[m.id] = now.addingTimeInterval(Self.forgetFor) }
             messages.removeAll(where: due)
         }
 

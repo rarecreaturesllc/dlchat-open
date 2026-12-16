@@ -45,6 +45,26 @@ final class ReceiverTests: XCTestCase {
         XCTAssertNil(Receiver.read(words: Array(all.dropLast()), trying: [keys]))
     }
 
+    func testShortRepliesOpenAtTheirActualSpokenLength() throws {
+        XCTAssertEqual(Receiver.minimumWords, 11)
+        for (reply, length) in [("yes", 11), ("go now", 12)] {
+            let spoken = try Composer.compose(text: reply, keys: keys, sentAt: sentAt)
+            XCTAssertEqual(spoken.count, length)
+            XCTAssertEqual(Receiver.read(words: spoken, trying: [keys])?.text, reply)
+            XCTAssertNil(Receiver.read(words: spoken, trying: [other]))
+            XCTAssertNil(Receiver.read(words: Array(spoken.dropLast()), trying: [keys]))
+            var missed = spoken
+            missed[1] = "?"
+            let result = Receiver.repair(words: missed, trying: [keys])
+            XCTAssertEqual(result?.text, reply)
+            XCTAssertEqual(result?.repair?.position, 1)
+        }
+        let longer = try words()
+        for count in 10...12 {
+            XCTAssertNil(Receiver.read(words: Array(longer.prefix(count)), trying: [keys]))
+        }
+    }
+
     func testMissingWordIsRepairedAndLabelled() throws {
         var heard = try words()
         let original = heard[7]

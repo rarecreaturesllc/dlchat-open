@@ -29,9 +29,14 @@ extension Composer {
         text: String, keys: Keys, sentAt: Date = Date(), flags: UInt8 = 0, replyTo: ReplyTo? = nil, callSign: CallSign? = nil
     ) throws -> Data {
         let tagBits = QRTransport.tagBits
-        // Encrypted words or sound posted in Chat go as raw frame bits, not spelled out letter by letter.
-        // Other text keeps its ! ? . , (see `Punctuation`).
-        var coded = try ChatCarry.parse(text).map { try ChatCarry.body($0) } ?? Punctuation.encode(text)
+        // Older readers require 13 words to recognize a compact carrier. Keep sending
+        // shorter replies as text so they see the whole list and any reply or call sign.
+        var coded: Bits
+        if let carried = ChatCarry.parse(text), carried.frame.bits.count >= 13 * WordList.bitsPerWord {
+            coded = try ChatCarry.body(carried)
+        } else {
+            coded = try Punctuation.encode(text)
+        }
         if let replyTo { coded.append(replyTo.bits) }
         if let callSign { coded.append(callSign.bits) }
         let body = WordCodec.pad(coded, tagBits: tagBits)

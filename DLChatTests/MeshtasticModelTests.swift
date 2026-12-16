@@ -366,6 +366,29 @@ final class MeshtasticModelTests: XCTestCase {
         XCTAssertEqual(p.mesh.problem, "Too long for the radio. Shorten the message to send it by radio.")
     }
 
+    func testImmediateSameTextSendsNeverDisplaceEarlierOwners() async throws {
+        let p = try phone(try Phrase.generate(words: 10), node: 0xA1)
+        p.mesh.setOn(true)
+        p.mesh.choose(p.mesh.radios[0])
+        let group = try XCTUnwrap(p.groups.groups.first)
+        var accepted = 0
+        // No suspension between calls. A 6-bit salt cannot provide 72 distinct
+        // identities in a time slot. Refusing a send must leave earlier owners intact.
+        for _ in 0..<72 {
+            if ChatSender.send(text: "again", flags: 0, group: group, room: "",
+                               groups: p.groups, online: p.online, mesh: p.mesh) == nil {
+                accepted += 1
+            }
+        }
+        XCTAssertGreaterThan(accepted, 0)
+        for _ in 0..<100 where p.groups.chatMessages(groupID: group.id).count < accepted {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let rows = p.groups.chatMessages(groupID: group.id)
+        XCTAssertEqual(Set(rows.map(\.id)).count, accepted)
+        XCTAssertTrue(rows.allSatisfy { $0.via == "radio" })
+    }
+
     func testSentByRadioIsRecordedThatWayWhenOffline() async throws {
         let p = try phone(try Phrase.generate(words: 10), node: 0xA1)
         p.mesh.setOn(true); p.mesh.choose(p.mesh.radios[0])

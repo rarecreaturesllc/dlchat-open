@@ -1,4 +1,5 @@
 import DLCore
+import SwiftUI
 import XCTest
 @testable import DLChat
 
@@ -196,6 +197,265 @@ final class ComposeModelTests: XCTestCase {
         model.text = ""
         try await Task.sleep(for: .milliseconds(600))  // past the draft autosave
         XCTAssertEqual(ComposeModel(groups: GroupModel(vault: vault)).draftAfterSync, "")
+    }
+
+    func testPostingToAnotherGroupKeepsItsMatchingDraft() throws {
+        let vault = makeVault()
+        try addGroup(vault)
+        try addGroup(vault)
+        let groups = GroupModel(vault: vault)
+        let compose = ComposeModel(groups: groups)
+        compose.syncGroup()
+        let target = try XCTUnwrap(groups.activeGroup)
+        let source = try XCTUnwrap(groups.groups.first { $0.id != target.id })
+        compose.text = "  check in "
+        groups.setActive(source)
+        compose.syncGroup()
+        compose.text = "check in"
+
+        // Send posts to the chosen chat, then immediately opens that group's draft.
+        compose.sent()
+        groups.setActive(target)
+        compose.syncGroup()
+        XCTAssertEqual(compose.text, "  check in ")
+        XCTAssertEqual(compose.count, Composer.wordCount(text: "check in"))
+        compose.text += " "
+        compose.flush()
+        XCTAssertEqual(groups.draft(for: target.id), "  check in  ")
+        XCTAssertEqual(groups.draft(for: source.id), "")
+        groups.setActive(source)
+        compose.syncGroup()
+        groups.setActive(target)
+        compose.syncGroup()
+        XCTAssertEqual(compose.text, "  check in  ")
+    }
+
+    func testLateDictationDoesNotEraseTheNextDraft() throws {
+        let vault = makeVault()
+        try addGroup(vault)
+        try addGroup(vault)
+        let groups = GroupModel(vault: vault)
+        let compose = ComposeModel(groups: groups)
+        compose.syncGroup()
+        let target = try XCTUnwrap(groups.activeGroup)
+        let source = try XCTUnwrap(groups.groups.first { $0.id != target.id })
+        compose.text = "waiting here"
+        groups.setActive(source)
+        compose.syncGroup()
+        compose.text = "sent"
+        compose.sent()
+        compose.text = "new text"
+        compose.text = "sent "
+        XCTAssertEqual(compose.text, "new text")
+        groups.setActive(target)
+        compose.syncGroup()
+        compose.text = "sent"
+        XCTAssertEqual(compose.text, "waiting here")
+        XCTAssertEqual(compose.count, Composer.wordCount(text: "waiting here"))
+        compose.flush()
+        XCTAssertEqual(groups.draft(for: target.id), "waiting here")
+        XCTAssertEqual(groups.draft(for: source.id), "new text")
+    }
+
+    func testLateDictationDoesNotEnterAnEmptyGroup() throws {
+        let vault = makeVault()
+        try addGroup(vault)
+        try addGroup(vault)
+        let groups = GroupModel(vault: vault)
+        let compose = ComposeModel(groups: groups)
+        compose.syncGroup()
+        let target = try XCTUnwrap(groups.groups.first { $0.id != groups.activeGroup?.id })
+        compose.text = "new text"
+        compose.sent()
+        groups.setActive(target)
+        compose.syncGroup()
+        compose.text = "new text "
+        XCTAssertEqual(compose.text, "")
+        XCTAssertEqual(compose.count, 0)
+    }
+
+    func testDiscardForgetsTheLastSentText() {
+        let compose = ComposeModel(groups: GroupModel(vault: makeVault()))
+        compose.syncGroup()
+        compose.text = "hello"
+        compose.sent()
+        compose.discard()
+        compose.syncGroup()
+        compose.text = "hello"
+        XCTAssertEqual(compose.text, "hello")
+    }
+
+    func testSendKeepsWordAndNumberBoundariesAcrossPastedLines() throws {
+        let compose = ComposeModel(groups: GroupModel(vault: makeVault()))
+        compose.syncGroup()
+        for separator in ["\n", "\r", "\r\n", "\n\n", "\u{2028}", "\u{2029}"] {
+            let pasted = "gate 12\(separator)34 people\(separator)on foot"
+            compose.text = ""
+            XCTAssertTrue(compose.editSendText(pasted, for: compose.sendFieldID))
+            XCTAssertEqual(compose.text, "gate 12 34 people on foot")
+            XCTAssertEqual(compose.count, Composer.wordCount(text: compose.text))
+            XCTAssertEqual(try TextCodec.encode(compose.text), try TextCodec.encode(pasted))
+        }
+        compose.text = "123456"
+        XCTAssertTrue(compose.editSendText("12\n34\n56", for: compose.sendFieldID))
+        XCTAssertEqual(compose.text, "12 34 56")
+    }
+
+    func testSendReturnKeepsTheExistingTextAndIgnoresStaleEdits() {
+        let compose = ComposeModel(groups: GroupModel(vault: makeVault()))
+        compose.syncGroup()
+        compose.text = "gate 42"
+        for edit in ["\ngate 42", "gate 4\n2", "gate 42\n", "gate \n", "\n"] {
+            XCTAssertTrue(compose.editSendText(edit, for: compose.sendFieldID))
+            XCTAssertEqual(compose.text, "gate 42")
+        }
+        XCTAssertFalse(compose.editSendText("gate 42", for: compose.sendFieldID))
+        XCTAssertFalse(compose.editSendText("previous\ndraft", for: UUID()))
+        XCTAssertEqual(compose.text, "gate 42")
+    }
+
+    func testSendLeavesExistingChatLineBreaksAlone() {
+        let compose = ComposeModel(groups: GroupModel(vault: makeVault()))
+        compose.syncGroup()
+        compose.text = "gate 12\n34"
+        XCTAssertFalse(compose.editSendText("gate 12\n34!", for: compose.sendFieldID))
+        XCTAssertEqual(compose.text, "gate 12\n34!")
+        XCTAssertTrue(compose.editSendText("gate 12\n34!\n", for: compose.sendFieldID))
+        XCTAssertEqual(compose.text, "gate 12\n34!")
+    }
+
+    func testSendBeforeFirstGroupAndAfterDiscardIgnoresTheOldField() {
+        let compose = ComposeModel(groups: GroupModel(vault: makeVault()))
+        let old = compose.sendFieldID
+        XCTAssertFalse(compose.editSendText("early input", for: old))
+        compose.syncGroup()
+        XCTAssertEqual(compose.text, "early input")
+        compose.discard()
+        XCTAssertFalse(compose.editSendText("stale", for: old))
+        XCTAssertEqual(compose.text, "")
+        let fresh = compose.sendFieldID
+        XCTAssertFalse(compose.editSendText("new", for: fresh))
+        XCTAssertFalse(compose.editSendText("stale", for: old))
+        XCTAssertEqual(compose.text, "new")
+    }
+
+    func testChatAndSendIgnoreEditsAfterLeavingTheField() {
+        let compose = ComposeModel(groups: GroupModel(vault: makeVault()))
+        let send = compose.sendFieldID
+        XCTAssertFalse(compose.editSendText("first draft", for: send))
+        compose.retireField()
+        let chat = compose.sendFieldID
+        XCTAssertEqual(compose.text, "first draft")
+        compose.editChatText("new\nline", for: chat)
+        XCTAssertFalse(compose.editSendText("stale\npaste", for: send))
+        XCTAssertEqual(compose.text, "new\nline")
+        compose.sent()
+        compose.editChatText("revised after posting", for: chat)
+        XCTAssertTrue(compose.text.isEmpty)
+        let nextChat = compose.sendFieldID
+        compose.editChatText("new draft", for: nextChat)
+        compose.retireField()
+        compose.editChatText("stale", for: nextChat)
+        XCTAssertEqual(compose.text, "new draft")
+        XCTAssertEqual(compose.count, Composer.wordCount(text: "new draft"))
+    }
+
+    func testChatCannotOverwriteAnotherGroupsDraft() throws {
+        let vault = makeVault()
+        try addGroup(vault)
+        try addGroup(vault)
+        let groups = GroupModel(vault: vault)
+        let compose = ComposeModel(groups: groups)
+        compose.syncGroup()
+        let a = try XCTUnwrap(groups.activeGroup)
+        let b = try XCTUnwrap(groups.groups.first { $0.id != a.id })
+        let first = compose.sendFieldID
+        compose.editChatText("A", for: first)
+        groups.setActive(b)
+        compose.editChatText("late before sync", for: first)
+        compose.syncGroup()
+        let other = compose.sendFieldID
+        compose.editChatText("B", for: other)
+        compose.editChatText("late after sync", for: first)
+        groups.setActive(a)
+        compose.syncGroup()
+        compose.editChatText("previous visit", for: first)
+        compose.editChatText("other group", for: other)
+        XCTAssertEqual(compose.text, "A")
+        XCTAssertEqual(groups.draft(for: b.id), "B")
+        let last = compose.sendFieldID
+        compose.discard()
+        compose.editChatText("late after discard", for: last)
+        XCTAssertTrue(compose.text.isEmpty)
+    }
+
+    func testDirectAndMeshKeepNewDraftWhenAnOldKeyboardWritesBack() {
+        var draft = ChatDraft()
+        let binding = Binding(get: { draft }, set: { draft = $0 })
+        let first = draft.field
+        let keyboard = binding[field: first]
+        keyboard.wrappedValue = "yes"
+        draft.sent()
+        let second = draft.field
+        draft[field: second] = " yes "
+        XCTAssertTrue(draft.text.isEmpty)
+        draft[field: second] = "new\nmessage"
+        draft[field: second] = "yes\n"
+        keyboard.wrappedValue = "revised old message"
+        XCTAssertEqual(draft.text, "new\nmessage")
+        XCTAssertTrue(draft[field: first].isEmpty)
+        draft.sent()
+        draft[field: second] = "late"
+        XCTAssertTrue(draft.text.isEmpty)
+        draft[field: draft.field] = "🚲 café"
+        XCTAssertEqual(draft.text.utf8.count, 10)
+    }
+
+    func testTypingANewMessageCanPassThroughThePreviousText() {
+        let compose = ComposeModel(groups: GroupModel(vault: makeVault()))
+        compose.syncGroup()
+        var draft = ChatDraft()
+        draft[field: draft.field] = "yes"
+        compose.text = "yes"
+        draft.sent()
+        compose.sent()
+        for character in "yesterday" {
+            draft[field: draft.field].append(character)
+            compose.editChatText(compose.text + String(character), for: compose.sendFieldID)
+        }
+        XCTAssertEqual(draft.text, "yesterday")
+        XCTAssertEqual(compose.text, "yesterday")
+        for edit in ["yes!", "yes", "yes "] {
+            draft[field: draft.field] = edit
+            compose.editChatText(edit, for: compose.sendFieldID)
+            XCTAssertEqual(draft.text, edit)
+            XCTAssertEqual(compose.text, edit)
+        }
+        draft[field: draft.field] = "gate 1"
+        draft.sent()
+        for character in "gate 12" { draft[field: draft.field].append(character) }
+        XCTAssertEqual(draft.text, "gate 12")
+    }
+
+    func testRestoredPrefixDoesNotAcceptALateReplacement() throws {
+        let vault = makeVault()
+        try addGroup(vault)
+        try addGroup(vault)
+        let groups = GroupModel(vault: vault)
+        let other = try XCTUnwrap(groups.groups.first { $0.id != groups.activeGroup?.id })
+        try groups.setDraft("sen", for: other.id)
+        let compose = ComposeModel(groups: groups)
+        compose.syncGroup()
+        let original = compose.sendFieldID
+        compose.editChatText("sent", for: original)
+        compose.sent()
+        groups.setActive(other)
+        compose.syncGroup()
+        compose.editChatText("sent", for: original)
+        compose.editChatText("sent ", for: compose.sendFieldID)
+        compose.flush()
+        XCTAssertEqual(compose.text, "sen")
+        XCTAssertEqual(groups.draft(for: other.id), "sen")
     }
 
     func testSentEchoOnlyMatchesTheSameTextSoonAfter() {

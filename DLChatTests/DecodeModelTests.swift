@@ -83,6 +83,25 @@ final class DecodeModelTests: XCTestCase {
         XCTAssertEqual(message.text, "meet at the church at noon")
     }
 
+    func testShortRepliesOpenByEntryAndByPastingCarriedWords() throws {
+        let (decode, compose) = try makeModels()
+        for reply in ["yes", "go now"] {
+            let words = sentWords(compose, reply)
+            for word in words {
+                XCTAssertEqual(decode.outcome, .typing)
+                decode.add(word)
+            }
+            guard case .message(let typed, _) = decode.outcome else { return XCTFail("short reply did not open") }
+            XCTAssertEqual(typed.text, reply)
+            decode.clear()
+            decode.paste(try XCTUnwrap(ChatCarry.text(words: words)))
+            XCTAssertEqual(decode.entered, words)
+            guard case .message(let pasted, _) = decode.outcome else { return XCTFail("short paste did not open") }
+            XCTAssertEqual(pasted.text, reply)
+            decode.clear()
+        }
+    }
+
     /// Send > Copy the words, pasted from a chat app (which may add a line break or trailing space).
     func testPastedWordsFromAChatDecode() throws {
         let (decode, compose) = try makeModels()

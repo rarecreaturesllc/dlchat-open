@@ -156,14 +156,11 @@ struct MeshChatView: View {
 private struct MeshComposer: View {
     let limit: Int
     let onSend: (String) -> String?
-    @State private var text = ""
+    @State private var draft = ChatDraft()
     @State private var problem: String?
     @FocusState private var focused: Bool
-    /// A new box after each send, and the sent text kept out of it: voice typing writes it back.
-    @State private var field = 0
-    @State private var echo = SentEcho()
 
-    private var bytes: Int { text.trimmingCharacters(in: .whitespacesAndNewlines).utf8.count }
+    private var bytes: Int { draft.text.trimmingCharacters(in: .whitespacesAndNewlines).utf8.count }
 
     var body: some View {
         VStack(alignment: .leading, spacing: DLSpace.xs) {
@@ -173,19 +170,16 @@ private struct MeshComposer: View {
                     .accessibilityIdentifier("mesh-problem")
             }
             HStack(alignment: .bottom, spacing: DLSpace.xs) {
-                TextField("Meshtastic message", text: $text, axis: .vertical)
+                TextField("Meshtastic message", text: $draft[field: draft.field], axis: .vertical)
                     .focused($focused)
                     .chatKeyboard()
                     .chatBox()
                     .padding(.leading, 12)
                     .accessibilityIdentifier("mesh-field")
                     // Focus moves to the new box once it is there, so the keyboard stays up for the next message.
-                    .task(id: field) { if field > 0 { focused = true } }
-                    .id(field)
-                    .onChange(of: text) {
-                        problem = nil
-                        if echo.isEcho(text) { text = "" }
-                    }
+                    .task(id: draft.field) { if draft.field > 0 && !Task.isCancelled { focused = true } }
+                    .id(draft.field)
+                    .onChange(of: draft.text) { problem = nil }
                 if bytes > limit * 3 / 4 {
                     Text("\(bytes)/\(limit)").font(.dl(.caption, .semibold)).monospacedDigit()
                         .foregroundStyle(bytes > limit ? Color.dlWarn : Color.dlSoft)
@@ -211,13 +205,12 @@ private struct MeshComposer: View {
     }
 
     private func send() {
-        if let why = onSend(text) {
+        guard bytes > 0, bytes <= limit else { return }
+        if let why = onSend(draft.text) {
             problem = why
             Haptics.error()
         } else {
-            echo.sent(text)
-            text = ""
-            field += 1
+            draft.sent()
             Haptics.tap()
         }
     }

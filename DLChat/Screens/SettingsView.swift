@@ -24,6 +24,7 @@ struct SettingsView: View {
     @State private var experimenting = false
     @State private var newRelay = ""
     @State private var showingInternet = false
+    @State private var retentionUnavailable = false
     @FocusState private var relayFocused: Bool
     /// Send Debug Logs: kept in memory only (no UserDefaults trace), like every other field here.
     @State private var problem = ""
@@ -74,7 +75,7 @@ struct SettingsView: View {
         }
         .preferredColorScheme(.dark)
         .tint(Color.dlGo)
-        .task { groups.loadRetention(); refreshExport() }
+        .task { retentionUnavailable = !groups.loadRetention() }
         .sheet(isPresented: $practicing) { PracticeView { practicing = false } }
         .sheet(isPresented: $showingRules) { RadioNoticeView { showingRules = false } }
         .sheet(isPresented: $acceptingRadio) {
@@ -100,16 +101,30 @@ struct SettingsView: View {
         CallSignEditor(groups: groups)
         note("Up to 4 letters or numbers and a colour. Friends see it on your Chat messages so they know who wrote what. It's sealed inside each message, so relays and radios never see it. Anyone in a group can pick any call sign, so it isn't proof of who sent something. Wipe removes it.")
 
-        ViewThatFits(in: .horizontal) {
-            HStack { subheading("Keep messages for"); Spacer(); retentionPicker }
-            VStack(alignment: .leading, spacing: DLSpace.xs) { subheading("Keep messages for"); retentionPicker }
+        if retentionUnavailable {
+            subheading("Keep messages for")
+            note("Couldn’t read your message history setting. Reopen Settings to try again.")
+        } else {
+            ViewThatFits(in: .horizontal) {
+                HStack { subheading("Keep messages for"); Spacer(); retentionPicker }
+                VStack(alignment: .leading, spacing: DLSpace.xs) { subheading("Keep messages for"); retentionPicker }
+            }
+            switch groups.retention {
+            case .off:
+                note("Received messages aren’t saved in history, so you may see repeats. Queued messages stay on this phone until sent or deleted.")
+            case .forever:
+                note("Saved messages stay on this phone until you erase them.")
+            default:
+                note("Older messages are erased from this phone automatically.")
+            }
         }
-        note(groups.retention == .off
-             ? "Nothing is kept, so a repeated message cannot be spotted."
-             : "Older messages are erased from this phone automatically.")
 
         SettingsFold(title: "Export received messages", id: "settings-fold-export") {
+            // Only prepare plaintext while this section is visible. Expiry can
+            // change the history while Settings stays open.
             note(SettingsText.exportNote)
+                .onChange(of: groups.chatVersion, initial: true) { refreshExport() }
+                .onDisappear { exported = "" }
             if exported.isEmpty {
                 Text("No received messages to export.").font(.dl(.body)).foregroundStyle(Color.dlText)
                     .accessibilityIdentifier("settings-export-empty")
@@ -121,7 +136,7 @@ struct SettingsView: View {
     }
 
     private var retentionPicker: some View {
-        RetentionPicker(groups: groups, changed: refreshExport)
+        RetentionPicker(groups: groups)
             .accessibilityIdentifier("settings-retention")
     }
 

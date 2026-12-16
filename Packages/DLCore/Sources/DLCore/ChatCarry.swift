@@ -13,6 +13,13 @@ public enum ChatCarry {
         case words = "dlwords"
         /// A tone frame (128-bit tag): Receive > Decrypt Sound plays it, then opens it.
         case sound = "dlsound"
+
+        fileprivate var minimumWords: Int {
+            switch self {
+            case .words: return Receiver.minimumWords
+            case .sound: return WordCodec.minimumFrameWords(tagBits: QRTransport.tagBits)
+            }
+        }
     }
 
     public struct Carried: Equatable {
@@ -60,7 +67,7 @@ public enum ChatCarry {
         let parts = text.split(whereSeparator: \.isWhitespace).map { $0.lowercased() }
         guard let first = parts.first, let kind = Kind(rawValue: first) else { return nil }
         let words = Array(parts.dropFirst())
-        guard words.count >= Receiver.minimumWords, words.count <= maxWords,
+        guard words.count >= kind.minimumWords, words.count <= maxWords,
               let frame = try? WordCodec.decode(words), fits(kind, frame) else { return nil }
         return Carried(kind: kind, frame: frame)
     }
@@ -84,7 +91,7 @@ public enum ChatCarry {
         guard let kind = Kind(rawValue: marker), end + 8 <= body.count else { return nil }
         let count = Int(body.value(at: end, width: 8))
         let bits = count * WordList.bitsPerWord
-        guard count >= Receiver.minimumWords, end + 8 + bits <= body.count else { return nil }
+        guard count >= kind.minimumWords, end + 8 + bits <= body.count else { return nil }
         let frame = Frame(bits: body.slice(from: end + 8, count: bits))
         guard fits(kind, frame) else { return nil }
         return Carried(kind: kind, frame: frame).text

@@ -61,6 +61,9 @@ final class OnlineModel {
     /// Bumped whenever Tor is turned off or wiped, so a start that finishes late is ignored.
     @ObservationIgnored private var torRun = 0
     @ObservationIgnored private var flushing = false
+    @ObservationIgnored private var flushRequested = false
+    @ObservationIgnored private var pendingDelivery: QueuedDelivery?
+    @ObservationIgnored private var sendGeneration = 0
     @ObservationIgnored private let torStart: TorStart
 
     typealias TorStart = @MainActor (_ progress: @escaping @Sendable (Int) -> Void) async throws -> UInt16
@@ -251,8 +254,12 @@ final class OnlineModel {
         guard !value else {
             endBackgroundTask()
             active = true
+            // Held echoes and receipts need the saved outgoing identity first.
+            finishPendingDelivery()
             storeHeldWires()
             refresh()
+            // A short background stay can keep the same connection, with no new callback.
+            if connected > 0 { Task { await self.flushQueue() } }
             return
         }
         guard active, backgroundTask == .invalid else { return }
@@ -320,33 +327,63 @@ final class OnlineModel {
     /// than as waiting when no relay does.
     @discardableResult
     /// `useRelays` false: the person chose the radio only (Chat's ^ menu), so nothing goes online.
-    func send(wire: Data, keySet: KeySet, sentBy: String? = nil, useRelays: Bool = true, skipping: Set<String> = []) async -> Int {
-        guard let message = Receiver.readNearby(wire: wire, trying: [keySet.keys]) else { return 0 }
+    func send(wire: Data, keySet: KeySet, sentBy: String? = nil, useRelays: Bool = true, skipping: Set<String> = [],
+              reservation: GroupModel.PendingSend? = nil) async -> Int {
+        let wipes = groups.vault.wipesStarted
+        let generation = sendGeneration
+        // Losing access to the group list while publishing does not mean the person left.
+        // Only save that result locally until membership can be checked again.
+        var stillJoined: Bool {
+            sendGeneration == generation && groups.vault.wipesStarted == wipes &&
+                (groups.loadFailed || groups.groups.contains { $0.id == keySet.groupID })
+        }
+        guard !groups.loadFailed, stillJoined, let message = Receiver.readNearby(wire: wire, trying: [keySet.keys]) else {
+            if let reservation { groups.stopTracking(reservation) }
+            return 0
+        }
+        guard let token = reservation ?? groups.trackSend(message, from: keySet), groups.isCurrent(token) else { return 0 }
+        defer { if message.readOnce { groups.stopTracking(token) } }
+        let event = isOn && useRelays ? try? Online.event(wire: wire, keys: keySet.keys) : nil
         let keep = groups.retention != .off
+        let pending = message.readOnce ? nil : token
         let transientID = UUID().uuidString
         if message.readOnce {
             transient.append(StoredMessage(id: transientID, groupID: keySet.groupID, room: keySet.room, text: message.text,
                                            sentAt: message.sentAt, recordedAt: Date(), repairedWord: nil, duress: message.duress,
                                            timesHeard: 1, outgoing: true, via: "online", replyTo: message.replyTo?.fingerprint))
-        } else if keep {
-            groups.recordSent(message, from: keySet, via: isOn && useRelays ? "online" : (sentBy ?? "queued"), relays: nil)
+        } else if keep, event != nil {
+            groups.recordSent(message, from: keySet, via: "online", relays: nil)
         }
-        guard isOn, useRelays, let event = try? Online.event(wire: wire, keys: keySet.keys) else {
-            if !keep, !message.readOnce { showUnkept(message, keySet, via: sentBy, relays: nil) }
-            if message.readOnce { settleTransient(transientID, via: sentBy, relays: nil) }
-            return 0
-        }
-        seen.insert(event.id)
-        var accepted = await pool(for: keySet.groupID).publish(event, skipping: skipping)
-        if cloudOn, let mailbox = event.tags.first?.last, await cloud.send(event, mailbox: mailbox) { accepted += 1 }
-        if message.readOnce {
-            settleTransient(transientID, via: route(sentBy: sentBy, relays: accepted), relays: accepted > 0 ? accepted : nil)
-        } else {
-            if keep {
-                groups.recordSent(message, from: keySet, via: route(sentBy: sentBy, relays: accepted) ?? "queued", relays: accepted)
-            } else {
-                showUnkept(message, keySet, via: route(sentBy: sentBy, relays: accepted), relays: accepted > 0 ? accepted : nil)
+        defer {
+            if !stillJoined {
+                if let pending { groups.stopTracking(pending) }
+                transient.removeAll { $0.id == transientID }
             }
+            // A receipt can arrive while another relay is still answering.
+            if active { storeHeldWires() }
+        }
+        var current: Bool { stillJoined && (pending.map(groups.isCurrent) ?? true) }
+        var accepted = 0
+        if let event {
+            seen.insert(event.id)
+            accepted = await pool(for: keySet.groupID).publish(event, skipping: skipping)
+            guard current else { return accepted }
+            if !groups.loadFailed {
+                if cloudOn, let mailbox = event.tags.first?.last, await cloud.send(event, mailbox: mailbox) { accepted += 1 }
+            }
+            guard current else { return accepted }
+        }
+        let via = route(sentBy: sentBy, relays: accepted)
+        if let pending {
+            if !keep, let via {
+                groups.stopTracking(pending)
+                showUnkept(message, keySet, via: via, relays: accepted > 0 ? accepted : nil)
+            } else {
+                groups.settleSend(pending, message: message, from: keySet, wire: wire, via: via ?? "queued",
+                                  relays: keep && event != nil ? accepted : nil, skipping: skipping, canSave: canReadKeys())
+            }
+        } else {
+            settleTransient(transientID, via: via, relays: accepted > 0 ? accepted : nil)
         }
         return accepted
     }
@@ -364,40 +401,74 @@ final class OnlineModel {
         guard let i = transient.firstIndex(where: { $0.id == id }) else { return }
         transient[i].via = via ?? "unsent"
         transient[i].relays = relays
+        // Chat displays a snapshot. Finishing changes the label without changing the row count.
+        groups.chatVersion += 1
     }
 
     /// Retention off: a sent message is shown for this session only. One that nothing took is stored
     /// as queued all the same, so it still goes out when a relay is reachable.
-    private func showUnkept(_ message: ReadMessage, _ keySet: KeySet, via: String?, relays: Int?) {
-        guard let via else { groups.recordSent(message, from: keySet, via: "queued", relays: nil); return }
+    private func showUnkept(_ message: ReadMessage, _ keySet: KeySet, via: String, relays: Int?) {
         unkept.append(StoredMessage(id: UUID().uuidString, groupID: keySet.groupID, room: keySet.room, text: message.text,
                                     sentAt: message.sentAt, recordedAt: Date(), repairedWord: nil, duress: message.duress,
                                     timesHeard: 1, outgoing: true, via: via, relays: relays, replyTo: message.replyTo?.fingerprint))
     }
 
+    /// Saving the result of an initial send or an accepted retry can fail while the phone
+    /// is locked. Retry local writes before sending anything else from the queue.
+    @discardableResult
+    private func finishPendingDelivery() -> Bool {
+        guard canReadKeys() else { return false }
+        if let pendingDelivery {
+            do {
+                if let row = try groups.finishQueued(pendingDelivery) { unkept.append(row) }
+                self.pendingDelivery = nil
+            } catch { return false }
+        }
+        return groups.retryPendingSends()
+    }
+
     /// Re-sends messages that were waiting for a connection, newly sealed. One flush at a time: each
     /// relay that connects asks for one, and overlapping flushes would send each message again.
     func flushQueue() async {
-        guard !flushing else { return }
+        guard !flushing else { flushRequested = true; return }
         flushing = true
         defer { flushing = false }
-        let keySets = groups.keySets()
+        repeat {
+            flushRequested = false
+            await flushAvailable()
+        } while flushRequested
+    }
+
+    private func flushAvailable() async {
+        guard finishPendingDelivery() else { return }
+        if active { storeHeldWires() }
+        let wipes = groups.vault.wipesStarted
+        let generation = sendGeneration
+        var canSend: Bool {
+            active && isOn && !Task.isCancelled && canReadKeys() && groups.vault.wipesStarted == wipes
+        }
         for group in groups.groups {
-            for stored in groups.chatMessages(groupID: group.id) where stored.isOutgoing && stored.via == "queued" {
-                guard let keySet = keySets.first(where: { $0.groupID == group.id && $0.room == stored.room }),
-                      let frame = try? Composer.composeNearby(text: stored.text, keys: keySet.keys, sentAt: stored.sentAt, flags: stored.duress ? 1 : 0,
-                                                                replyTo: stored.replyTo.map(ReplyTo.init(fingerprint:)), callSign: groups.callSign),
-                      let event = try? Online.event(wire: NearbyWire.wire(frame: frame, ttl: 0), keys: keySet.keys) else { continue }
+            guard canSend else { return }
+            for stored in groups.queuedMessages(groupID: group.id) {
+                guard canSend else { return }
+                guard let (wire, message, keys) = groups.queuedWire(for: stored),
+                      let event = try? Online.event(wire: wire, keys: keys) else { continue }
+                let via = torOn ? "online-tor" : "online-direct"
                 seen.insert(event.id)
-                let accepted = await pool(for: group.id).publish(event)
-                guard accepted > 0, let message = Receiver.readNearby(wire: NearbyWire.wire(frame: frame, ttl: 0), trying: [keySet.keys]) else { continue }
-                // A new seal means a new identity: drop the queued copy and keep the sent one.
-                groups.deleteMessage(stored)
-                if groups.retention == .off {
-                    showUnkept(message, keySet, via: route(sentBy: nil, relays: accepted), relays: accepted)
-                } else {
-                    groups.recordSent(message, from: keySet, via: route(sentBy: nil, relays: accepted) ?? "queued", relays: accepted)
+                // A retry has a fresh identity. Reserve it before an echo or a read receipt
+                // can arrive, even if no relay has acknowledged the publish yet.
+                guard let pending = groups.trackSend(message, groupID: stored.groupID, room: stored.room) else { continue }
+                // A crash after publish must never leave an automatically retryable row.
+                guard groups.claimRetry(stored, sent: message) else {
+                    groups.stopTracking(pending)
+                    return
                 }
+                let accepted = await pool(for: group.id).publish(event, skipping: stored.skippedRelays(in: relays))
+                groups.stopTracking(pending)
+                guard generation == sendGeneration, groups.vault.wipesStarted == wipes else { return }
+                pendingDelivery = QueuedDelivery(queued: stored, sent: message, via: via, relays: accepted)
+                guard finishPendingDelivery() else { return }
+                if active { storeHeldWires() }
             }
         }
     }
@@ -444,38 +515,59 @@ final class OnlineModel {
     /// A sealed message the radio heard. The radio can stay connected while the iPhone is locked, when
     /// neither the keys nor the store can be read: the message waits in memory until the app is in front.
     func storeFromRadio(_ wire: Data) {
-        let locked = !canReadKeys() || (groups.keySets().isEmpty && !groups.groups.isEmpty)
-        if locked { hold(wire) } else { store(wire: wire) }
+        if !canReadKeys() || groupsUnavailable { _ = hold(wire) } else { store(wire: wire) }
     }
 
-    private func hold(_ wire: Data) {
-        if heldWires.count < Self.maxHeldWires, !heldWires.contains(wire) { heldWires.append(wire) }
+    private var groupsUnavailable: Bool {
+        groups.loadFailed || (!groups.groups.isEmpty && groups.keySets().isEmpty)
+    }
+
+    /// A relay event must remain eligible for redelivery if it did not fit.
+    private func hold(_ wire: Data) -> Bool {
+        if heldWires.contains(wire) { return true }
+        guard heldWires.count < Self.maxHeldWires else { return false }
+        heldWires.append(wire)
+        return true
     }
 
     private func storeHeldWires() {
         guard !heldWires.isEmpty, canReadKeys() else { return }
+        if groups.loadFailed { groups.reload() }
+        guard !groupsUnavailable else { return }
         let wires = heldWires
         heldWires = []
         wires.forEach { store(wire: $0) }
     }
 
     /// A sealed Nearby wire message from any carrier (relays, a Meshtastic radio): stored, or kept
-    /// in memory only if it is read once. False if no group here opens it.
+    /// in memory only if it is read once. False if not opened or the retry queue was full.
     @discardableResult
     func store(wire: Data, id: String = UUID().uuidString) -> Bool {
         // A read receipt: noted on our sent messages (if receipts are on here), never shown as a message.
         let receiptKeys = groups.receiptKeySets()
         if let receipt = ReadReceipt.open(wire: wire, trying: receiptKeys.map { $0.keys }) {
-            groups.applyReceipt(receipt, groupID: receiptKeys[receipt.keysIndex].groupID)
-            return true
+            let id = receiptKeys[receipt.keysIndex].groupID
+            if let pendingDelivery, pendingDelivery.groupID == id, receipt.refs.contains(pendingDelivery.receiptRef) {
+                return hold(wire)
+            }
+            return groups.applyReceipt(receipt, groupID: id) || hold(wire)
         }
         let keySets = groups.keySets()
         guard let message = Receiver.readNearby(wire: wire, trying: keySets.map(\.keys)) else { return false }
         let keySet = keySets[message.keysIndex]
-        // Deleted, purged or already read once here: a relay's copy is not shown again.
-        guard !groups.isForgotten(message, from: keySet) else { return true }
+        // A copy can arrive before our own outgoing record has been saved.
+        if groups.isPendingSend(message, from: keySet) { return true }
+        if let pendingDelivery, pendingDelivery.groupID == keySet.groupID,
+           pendingDelivery.sentID == StoredMessage.identity(of: message, groupID: keySet.groupID, room: keySet.room) { return true }
+        // A failed lookup is not evidence that this message is new. Wait for
+        // the replay check and any read-once marker before displaying it.
+        do {
+            guard try !groups.isForgotten(message, from: keySet) else { return true }
+            if message.readOnce { try groups.forget(message, from: keySet) }
+        } catch {
+            return hold(wire)
+        }
         if message.readOnce {
-            groups.forget(message, from: keySet)
             transient.append(StoredMessage(id: id, groupID: keySet.groupID, room: keySet.room, text: message.text,
                                            sentAt: message.sentAt, recordedAt: Date(), repairedWord: nil, duress: message.duress, timesHeard: 1,
                                            callSign: message.callSign, replyTo: message.replyTo?.fingerprint))
@@ -483,7 +575,7 @@ final class OnlineModel {
             Notifier.newMessage()
         } else {
             // Not saved (the store is locked): keep the sealed bytes and try again, and announce nothing yet.
-            guard let result = groups.recordChat(message, from: keySet) else { hold(wire); return true }
+            guard let result = groups.recordChat(message, from: keySet) else { return hold(wire) }
             if result == .new {
                 arrivals += 1
                 Notifier.newMessage()
@@ -500,6 +592,8 @@ final class OnlineModel {
 
     /// Panic wipe and duress: drop every socket, forget the settings and anything in memory.
     func wipe() {
+        sendGeneration += 1
+        groups.cancelPendingSends()
         graceTask?.cancel()
         graceTask = nil
         endBackgroundTask()
@@ -526,6 +620,8 @@ final class OnlineModel {
         seen = []
         heldWires = []
         caughtUp = []
+        pendingDelivery = nil
+        flushRequested = false
         connected = 0
     }
 }
