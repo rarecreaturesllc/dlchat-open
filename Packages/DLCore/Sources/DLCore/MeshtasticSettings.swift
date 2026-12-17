@@ -22,6 +22,14 @@ extension Meshtastic {
         return admin.data
     }
 
+    /// The config section inside an AdminMessage built by `setConfig`, so a second change to the same section
+    /// in one saved batch can start from the first change instead of undoing it.
+    public static func configSection(of admin: Data) -> Data? {
+        admin.isEmpty ? nil : Reader.fields(admin)?.bytes(34).flatMap(Reader.fields)?.first.flatMap { f -> Data? in
+            if case .bytes(let v) = f.value { return v } else { return nil }
+        }
+    }
+
     // MARK: LoRa
 
     /// The transmit power the radio is set to (LoRaConfig.tx_power, field 10, int32 dBm). 0 = the region's legal maximum.

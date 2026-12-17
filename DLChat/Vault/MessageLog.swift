@@ -33,7 +33,9 @@ enum Retention: String, Codable, CaseIterable, Identifiable {
 
     func expires(_ message: StoredMessage, at now: Date) -> Bool {
         // "Don't keep" still keeps a message waiting to go out until it is sent or deleted.
-        guard let seconds, !(self == .off && (message.isQueued || message.via == "unconfirmed")) else { return false }
+        // A clock correction can put recordedAt in the future. Off is immediate regardless of age.
+        if self == .off { return !message.isQueued && message.via != "unconfirmed" }
+        guard let seconds else { return false }
         return now.timeIntervalSince(message.recordedAt) >= seconds
     }
 }

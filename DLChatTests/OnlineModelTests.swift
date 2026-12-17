@@ -8,7 +8,7 @@ final class OnlineModelTests: XCTestCase {
     private var cleanup: [() -> Void] = []
     override func tearDown() { cleanup.forEach { $0() }; cleanup = [] }
 
-    private struct Phone { let groups: GroupModel; let compose: ComposeModel; let online: OnlineModel }
+    private struct Phone { let groups: GroupModel; let compose: ComposeModel; let online: OnlineModel; let defaults: UserDefaults }
 
     private func phone(_ phrase: Phrase, relay: URL, torStart: OnlineModel.TorStart? = nil) throws -> Phone {
         let dir = FileManager.default.temporaryDirectory.appending(path: "dlchat-online-\(UUID().uuidString)", directoryHint: .isDirectory)
@@ -26,7 +26,7 @@ final class OnlineModelTests: XCTestCase {
         online.setRelays([relay.absoluteString])
         let compose = ComposeModel(groups: groups)
         compose.syncGroup()
-        return Phone(groups: groups, compose: compose, online: online)
+        return Phone(groups: groups, compose: compose, online: online, defaults: defaults)
     }
 
     private func send(_ text: String, from p: Phone, readOnce: Bool = false) async -> Int {
@@ -149,6 +149,34 @@ final class OnlineModelTests: XCTestCase {
         p.compose.text = text
         p.compose.readOnce = readOnce
         return p.compose.prepareNearby()!
+    }
+
+    /// The Chats list counts what came in for a group whose chat is not showing, and the banner knows which
+    /// group the newest one was for. Opening the chat clears the count; a repeat and a wipe add nothing.
+    func testUnreadCountsPerGroupUntilItsChatIsOpen() throws {
+        let phrase = try Phrase.generate(words: 10)
+        let dead = URL(string: "ws://127.0.0.1:1")!
+        let a = try phone(phrase, relay: dead), b = try phone(phrase, relay: dead)
+        let groupID = b.groups.groups[0].id
+        let first = wire("one", from: a)
+        XCTAssertTrue(b.online.store(wire: first))
+        XCTAssertTrue(b.online.store(wire: first), "a relay's second copy is not a new message")
+        XCTAssertTrue(b.online.store(wire: wire("two", from: a, readOnce: true)))
+        XCTAssertEqual(b.online.unread[groupID], 2)
+        XCTAssertEqual(b.online.lastArrivalGroup, groupID)
+
+        b.online.openGroup = groupID
+        XCTAssertNil(b.online.unread[groupID], "opening the chat reads it")
+        XCTAssertTrue(b.online.store(wire: wire("three", from: a)))
+        XCTAssertNil(b.online.unread[groupID], "nothing is unread while the chat is on screen")
+        XCTAssertEqual(b.online.arrivals, 3)
+
+        b.online.openGroup = nil
+        XCTAssertTrue(b.online.store(wire: wire("four", from: a)))
+        XCTAssertEqual(b.online.unread[groupID], 1)
+        b.online.wipe()
+        XCTAssertTrue(b.online.unread.isEmpty)
+        XCTAssertNil(b.online.lastArrivalGroup)
     }
 
     /// CODE_AUDIT §5.4: relays keep sealed copies for days; a deleted message must not come back.
@@ -391,5 +419,172 @@ final class OnlineModelTests: XCTestCase {
         p.online.wipe()
         XCTAssertTrue(p.online.torOn)
         XCTAssertNil(p.online.enabled, "online itself is off again after a wipe")
+    }
+
+    // MARK: Radio only
+
+    /// Radio only closes every relay socket, so nothing is received online; turning it off connects again
+    /// and what the relay kept meanwhile arrives.
+    func testRadioOnlyClosesRelaysAndReceivesNothingOnline() async throws {
+        let relay = try MockRelay(); try await relay.start(); defer { relay.stop() }
+        let phrase = try Phrase.generate(words: 10)
+        let a = try phone(phrase, relay: relay.url), b = try phone(phrase, relay: relay.url)
+        for p in [a, b] { p.online.setEnabled(true); p.online.setActive(true) }
+        try await waitFor { a.online.connected == 1 && b.online.connected == 1 }
+        let sockets = relay.connectionCount
+
+        b.online.setRadioOnly(true)
+        XCTAssertFalse(b.online.isOn)
+        XCTAssertTrue(b.online.wantsOnline, "online chat stays chosen, only held closed")
+        XCTAssertEqual(b.online.connected, 0, "every socket closes at once")
+        XCTAssertTrue(b.online.openRelays(for: b.groups.groups[0].id).isEmpty)
+
+        let accepted = await send("are you there", from: a)
+        XCTAssertEqual(accepted, 1)
+        // Coming back to the app, a groups change and a relay list change must not reconnect.
+        b.online.setActive(true)
+        b.online.refresh()
+        b.online.setRelays([relay.url.absoluteString])
+        try await Task.sleep(for: .seconds(1))
+        let groupID = b.groups.groups[0].id
+        XCTAssertTrue(b.groups.chatMessages(groupID: groupID).isEmpty, "nothing arrives online in Radio only")
+        XCTAssertEqual(b.online.connected, 0)
+        XCTAssertEqual(relay.connectionCount, sockets, "no new socket was opened")
+
+        b.online.setRadioOnly(false)
+        try await waitFor { !b.groups.chatMessages(groupID: groupID).isEmpty }
+        XCTAssertEqual(b.groups.chatMessages(groupID: groupID).first?.text, "are you there")
+    }
+
+    /// In Radio only a message and a read receipt never reach a relay, whatever the caller asks for.
+    func testRadioOnlySendsNothingOnline() async throws {
+        let relay = try MockRelay(); try await relay.start(); defer { relay.stop() }
+        let a = try phone(try Phrase.generate(words: 10), relay: relay.url)
+        a.online.setEnabled(true); a.online.setActive(true)
+        try await waitFor { a.online.connected == 1 }
+        a.online.setRadioOnly(true)
+
+        a.compose.text = "by radio"
+        let wire = a.compose.prepareNearby()!
+        let keySet = a.groups.keySets().first { $0.room == "" }!
+        // As Chat sends it once the radio took it; `useRelays` is left at its default on purpose.
+        let accepted = await a.online.send(wire: wire, keySet: keySet, sentBy: "radio")
+        XCTAssertEqual(accepted, 0)
+        let groupID = a.groups.groups[0].id
+        XCTAssertEqual(a.groups.chatMessages(groupID: groupID).first?.via, "radio")
+
+        await a.online.sendReceipt(wire: wire, groupID: groupID, keys: keySet.keys)
+        try await Task.sleep(for: .milliseconds(500))
+        XCTAssertEqual(relay.storedCount, 0, "nothing reached the relay")
+        XCTAssertEqual(a.online.connected, 0)
+    }
+
+    /// A message that was waiting for a relay stays waiting in Radio only, and goes out once it is turned off.
+    func testRadioOnlyHoldsWaitingMessagesUntilTurnedOff() async throws {
+        let relay = try MockRelay(); try await relay.start(); defer { relay.stop() }
+        let a = try phone(try Phrase.generate(words: 10), relay: URL(string: "ws://127.0.0.1:1")!)
+        a.online.setEnabled(true); a.online.setActive(true)
+        _ = await send("hold this", from: a)
+        let groupID = a.groups.groups[0].id
+        XCTAssertEqual(a.groups.chatMessages(groupID: groupID).first?.via, "queued")
+
+        a.online.setRadioOnly(true)
+        a.online.setRelays([relay.url.absoluteString])  // a relay is now reachable, but must not be used
+        await a.online.flushQueue()
+        try await Task.sleep(for: .seconds(1))
+        XCTAssertEqual(relay.storedCount, 0)
+        XCTAssertEqual(relay.connectionCount, 0)
+        XCTAssertEqual(a.groups.chatMessages(groupID: groupID).first?.via, "queued", "still waiting, not lost")
+
+        a.online.setRadioOnly(false)
+        try await waitFor { relay.storedCount == 1 }
+        XCTAssertEqual(relay.storedCount, 1)
+        XCTAssertEqual(a.groups.chatMessages(groupID: groupID).count, 1)
+    }
+
+    /// Radio only is saved across launches, never starts Tor (not for Internet Messages or a support report
+    /// either), cancels a Tor start under way, and turning it off starts Tor again without a long wait.
+    func testRadioOnlyIsRememberedAndKeepsTorOff() async throws {
+        let relay = try MockRelay(); try await relay.start(); defer { relay.stop() }
+        final class Starts: @unchecked Sendable { var count = 0; var cancelled = 0 }
+        let starts = Starts()
+        let p = try phone(try Phrase.generate(words: 10), relay: relay.url) { _ in
+            starts.count += 1
+            // Like the real start: slow, and it stops when cancelled.
+            do { try await Task.sleep(for: .seconds(20)) } catch { starts.cancelled += 1; throw error }
+            return 9
+        }
+        p.online.setRadioOnly(true)
+        p.online.setEnabled(true)
+        p.online.setActive(true)
+        p.online.requestTor()  // Internet Messages asking for Tor
+        p.online.retryTor()
+        try await Task.sleep(for: .milliseconds(600))
+        XCTAssertEqual(starts.count, 0, "Tor is never started in Radio only")
+        XCTAssertNil(p.online.torPort)
+        XCTAssertEqual(TorStatus.text(p.online), "Tor is paused while Radio only is on.")
+        XCTAssertTrue(p.online.wantsOnline && p.online.torOn)
+        XCTAssertFalse(p.online.canSendSupport, "no anonymous report in Radio only, though online chat and Tor are on")
+        let support = try await p.online.sendSupport("help")
+        XCTAssertEqual(support, 0)
+        XCTAssertEqual(starts.count, 0)
+
+        let again = OnlineModel(groups: p.groups, defaults: p.defaults) { _ in starts.count += 1; return 9 }
+        XCTAssertTrue(again.radioOnly, "saved across launches")
+        XCTAssertFalse(again.isOn)
+
+        // Tor is connecting when Radio only comes on: that start is cancelled at once, not left running.
+        p.online.setRadioOnly(false)
+        try await waitFor { starts.count == 1 }
+        p.online.setRadioOnly(true)
+        try await waitFor { starts.cancelled == 1 }
+        XCTAssertEqual(starts.cancelled, 1, "the start under way is cancelled")
+        try await Task.sleep(for: .milliseconds(300))
+        XCTAssertEqual(starts.count, 1, "and no new one is made")
+        XCTAssertNil(p.online.torPort)
+        XCTAssertEqual(p.online.torProgress, 0)
+        XCTAssertEqual(relay.connectionCount, 0)
+        XCTAssertEqual(p.online.connected, 0)
+
+        // Off again: Tor starts afresh straight away.
+        p.online.setRadioOnly(false)
+        try await waitFor { starts.count == 2 }
+        XCTAssertEqual(starts.count, 2)
+        p.online.setRadioOnly(true)  // leave nothing running
+    }
+
+    /// Internet Messages in Radio only: no socket is opened for an invite or contact, the chat says why,
+    /// and turning Radio only off connects.
+    func testRadioOnlyClosesInternetMessages() async throws {
+        let relay = try MockRelay(); try await relay.start(); defer { relay.stop() }
+        let p = try phone(try Phrase.generate(words: 10), relay: relay.url)
+        let direct = DirectModel(online: p.online, vault: nil)
+        direct.allowWithoutTor = true  // the mock relay is on localhost
+        cleanup.insert({ direct.setActive(false) }, at: 0)
+        p.online.setRadioOnly(true)
+
+        let invite = try await direct.makeInvite()
+        direct.setActive(true)
+        let published = await direct.publishLink(for: invite)
+        XCTAssertFalse(published, "an invite link is not posted online")
+        await direct.flush()
+        try await Task.sleep(for: .milliseconds(700))
+        XCTAssertEqual(relay.connectionCount, 0, "no socket for Internet Messages in Radio only")
+        XCTAssertEqual(relay.storedCount, 0)
+        XCTAssertTrue(direct.problem?.contains("Radio only") == true, direct.problem ?? "no problem shown")
+
+        p.online.setRadioOnly(false)
+        direct.refresh()  // RootView does this when Radio only changes
+        try await waitFor { relay.connectionCount > 0 }
+        XCTAssertGreaterThan(relay.connectionCount, 0, "listening again once Radio only is off")
+        XCTAssertNil(direct.problem)
+    }
+
+    func testWipeTurnsRadioOnlyOff() throws {
+        let p = try phone(try Phrase.generate(words: 10), relay: URL(string: "ws://127.0.0.1:1")!)
+        p.online.setRadioOnly(true)
+        p.online.wipe()
+        XCTAssertFalse(p.online.radioOnly)
+        XCTAssertFalse(p.defaults.bool(forKey: OnlineModel.radioOnlyKey))
     }
 }

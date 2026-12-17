@@ -18,6 +18,8 @@ struct RootView: View {
     @State private var settings = false
     @State private var mode = 0
     @State private var banner = false
+    /// The chat the banner is about: named on it, and opened by tapping it. Nil opens the Chats list.
+    @State private var bannerChat: ChatSelection?
     @State private var bannerHide: Task<Void, Never>?
     @State private var reading = false
     @State private var showingQR = false
@@ -214,11 +216,13 @@ struct RootView: View {
         })
     }
 
-    /// A message arrived while another tab is showing.
-    private func showBanner() {
-        guard mode != 2, scenePhase == .active, !lock.coversApp else { return }
+    /// A message arrived for a chat that is not on screen (another tab, or another chat, is showing). The
+    /// Chats list needs no banner: the chat's row there gets a count.
+    private func showBanner(for chat: ChatSelection?) {
+        guard !(mode == 2 && (chatSelection == nil || chatSelection == chat)), scenePhase == .active, !lock.coversApp else { return }
+        bannerChat = chat
         banner = true
-        UIAccessibility.post(notification: .announcement, argument: "New message")
+        UIAccessibility.post(notification: .announcement, argument: NewMessageBanner.text(chat.map(title(of:))))
         bannerHide?.cancel()
         bannerHide = Task { try? await Task.sleep(for: .seconds(6)); if !Task.isCancelled { banner = false } }
     }
@@ -235,6 +239,23 @@ struct RootView: View {
             break
         }
         chatSelection = selection
+    }
+
+    /// The group whose chat is on screen and can be read right now: its messages are not counted as unread.
+    private var groupOnScreen: UUID? {
+        guard mode == 2, scenePhase == .active, !lock.coversApp, case .group(let id)? = chatSelection else { return nil }
+        return id
+    }
+
+    /// Unread messages in the groups that still exist.
+    private var groupUnread: Int { groups.groups.reduce(0) { $0 + (online.unread[$1.id] ?? 0) } }
+
+    private func exists(_ selection: ChatSelection) -> Bool {
+        switch selection {
+        case .group(let id): groups.groups.contains { $0.id == id }
+        case .direct(let id): direct.contact(id) != nil
+        case .mesh: true
+        }
     }
 
     private func title(of selection: ChatSelection) -> String {
@@ -258,7 +279,7 @@ struct RootView: View {
                 // Swipe right from the left edge goes back to the list, like the "Chats" link.
                 EdgeSwipeBack(back: { chatSelection = nil }) {
                     VStack(spacing: 0) {
-                        ChatBackBar(title: title(of: selection), totalUnread: direct.totalUnread) { chatSelection = nil }
+                        ChatBackBar(title: title(of: selection), totalUnread: groupUnread + direct.totalUnread + mesh.unreadShown) { chatSelection = nil }
                         switch selection {
                         case .direct(let id):
                             DirectChatView(direct: direct, contactID: id).id(id)
@@ -279,7 +300,7 @@ struct RootView: View {
     }
 
     private var chatDrawer: some View {
-        ChatDrawerView(groups: groups, direct: direct, mesh: mesh, open: openChat,
+        ChatDrawerView(groups: groups, online: online, direct: direct, mesh: mesh, open: openChat,
                        newGroup: { creating = true }, addContact: { incomingContact = nil; addingContact = true },
                        manageGroups: { picking = true }, manageContacts: { managingContacts = true }, manageMesh: { managingMesh = true })
     }
@@ -296,7 +317,8 @@ struct RootView: View {
                 }
                 .padding(.horizontal, DLSpace.md).padding(.top, DLSpace.xs)
 
-                TabSlider(selection: tabSelection, labels: ["Send", "Receive", "Chat", "Map"])
+                TabSlider(selection: tabSelection, labels: ["Send", "Receive", "Chat", "Map"],
+                          dots: groupUnread + direct.totalUnread + mesh.unreadShown > 0 ? [2] : [])
                     .padding(.horizontal, DLSpace.md).padding(.top, DLSpace.sm).padding(.bottom, DLSpace.xs)
 
                 Group {
@@ -307,17 +329,31 @@ struct RootView: View {
 
             }
         }
-        // A message arrived while another tab is showing: a small banner, no words, that opens Chat.
-        .overlay(alignment: .top) { NewMessageBanner(visible: banner) { chatSelection = nil; mode = 2; banner = false } }
-        .onChange(of: online.arrivals) { _, _ in showBanner() }
-        .onChange(of: direct.arrivals) { _, _ in showBanner() }
+        // A message arrived for a chat that is not showing: a small banner with the chat's name, never the
+        // sender or the words, that opens that chat.
+        .overlay(alignment: .top) {
+            NewMessageBanner(visible: banner, chat: bannerChat.map(title(of:))) {
+                // A chat deleted since the banner came up opens the Chats list instead.
+                if let chat = bannerChat, exists(chat) { openChat(chat) } else { chatSelection = nil }
+                mode = 2
+                banner = false
+            }
+        }
+        .onChange(of: online.arrivals) { _, _ in showBanner(for: online.lastArrivalGroup.map { .group($0) }) }
+        .onChange(of: direct.arrivals) { _, _ in showBanner(for: direct.lastArrivalContact.map { .direct($0) }) }
+        .onChange(of: groupOnScreen, initial: true) { _, id in online.openGroup = id }
         .onChange(of: online.torPort) { _, _ in direct.refresh() }
         .onChange(of: online.torOn) { _, _ in direct.refresh() }
+        // Radio only closes Internet Messages too, and opens them again when it is turned off.
+        .onChange(of: online.radioOnly) { _, _ in direct.refresh() }
         .onChange(of: mode) { _, m in
             compose.retireField()
             if m == 2 { banner = false }
         }
-        .onChange(of: chatSelection) { if mode == 2 { compose.retireField() } }
+        .onChange(of: chatSelection) { _, chat in
+            if mode == 2 { compose.retireField() }
+            if chat == nil || chat == bannerChat { banner = false }
+        }
         // Covers the main window's own content; the lock screen itself lives in `LockWindow`, above every sheet.
         .overlay { if lock.coversApp { Color.dlNight.ignoresSafeArea().accessibilityHidden(true) } }
         // Locked, or no PIN yet (first launch or an older install): either way nothing shows until a PIN is typed.
@@ -605,10 +641,15 @@ private struct TeleprompterView: View {
     }
 }
 
-/// The in-app "New message" banner: no group, sender or words, just a way into Chat.
+/// The in-app "New message" banner: the chat's name and a way into it. Never the sender or the words.
 private struct NewMessageBanner: View {
     let visible: Bool
+    /// The chat's name as the Chats list shows it, or nil when it is not known.
+    let chat: String?
     let open: () -> Void
+
+    static func text(_ chat: String?) -> String { chat.map { "New message in \($0)" } ?? "New message" }
+
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
@@ -617,15 +658,17 @@ private struct NewMessageBanner: View {
                 Button(action: { Haptics.tap(); open() }) {
                     HStack(spacing: DLSpace.sm) {
                         Circle().fill(Color.dlGo).frame(width: 8, height: 8).accessibilityHidden(true)
-                        Text("New message").font(.dl(.subheadline, .semibold)).foregroundStyle(Color.dlText)
-                        Text("Open Chat").font(.dl(.subheadline)).foregroundStyle(Color.dlGo)
+                        Text(Self.text(chat)).font(.dl(.subheadline, .semibold)).foregroundStyle(Color.dlText)
+                            .lineLimit(1).truncationMode(.middle)
+                        Text(chat == nil ? "Open Chat" : "Open").font(.dl(.subheadline)).foregroundStyle(Color.dlGo)
+                            .lineLimit(1).fixedSize()
                     }
                     .padding(.horizontal, DLSpace.md).frame(minHeight: DLSize.control)
                     .background(Color.dlPanel, in: RoundedRectangle.key)
                     .overlay { RoundedRectangle.key.stroke(Color.dlHairline, lineWidth: 1) }
                 }
                 .buttonStyle(.plain)
-                .padding(.top, DLSpace.xs)
+                .padding(.top, DLSpace.xs).padding(.horizontal, DLSpace.md)
                 .transition(reduceMotion ? .opacity : .move(edge: .top).combined(with: .opacity))
                 .accessibilityIdentifier("new-message-banner")
             }

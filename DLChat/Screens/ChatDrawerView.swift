@@ -9,11 +9,12 @@ enum ChatSelection: Hashable {
     case mesh(MeshConversation)
 }
 
-/// The Chat tab's drawer: every conversation, in four sections, each with a plain privacy label.
+/// The Chat tab's drawer: every conversation, in three sections, each with a plain privacy label.
 /// DL Group Chats (picture-invite and phrase groups), Internet Messages (one-to-one with anyone who has
-/// DLChat), Meshtastic Public (the radio's channels) and Meshtastic Nodes (direct messages to radios).
+/// DLChat), Meshtastic (the radio's channels and direct messages to radios).
 struct ChatDrawerView: View {
     let groups: GroupModel
+    let online: OnlineModel
     let direct: DirectModel
     let mesh: MeshtasticModel
     let open: (ChatSelection) -> Void
@@ -49,7 +50,7 @@ struct ChatDrawerView: View {
                         note("No groups yet.")
                     }
                     ForEach(groups.groups) { group in
-                        row(icon: "person.3.fill", title: group.name, subtitle: "\(group.wordCount)-word phrase", unread: 0) {
+                        row(icon: "person.3.fill", title: group.name, subtitle: "\(group.wordCount)-word phrase", unread: online.unread[group.id] ?? 0) {
                             open(.group(group.id))
                         }
                         .accessibilityIdentifier("drawer-group-\(group.name)")
@@ -72,8 +73,8 @@ struct ChatDrawerView: View {
                     if direct.contacts.isEmpty { addRow("Add a contact", id: "drawer-add-contact", action: addContact) }
                 }
 
-                section("public", title: "Meshtastic Public", count: shownChannels.count,
-                        label: "Public: anyone with a Meshtastic radio nearby can read these.", warn: true,
+                section("public", title: "Meshtastic", count: shownChannels.count,
+                        label: "Public channels: anyone with a Meshtastic radio nearby can read these. Messages to a single radio are encrypted to its key, but radio names and who talks to whom are visible on air.", warn: true,
                         manage: ManageKey(label: "Manage Meshtastic", id: "drawer-manage-public", action: manageMesh)) {
                     if !mesh.isOn {
                         note("Turn on the Meshtastic radio in Settings to see its channels.")
@@ -91,14 +92,7 @@ struct ChatDrawerView: View {
                             .accessibilityIdentifier("drawer-channel-\(channel.index)")
                         }
                     }
-                }
-
-                section("nodes", title: "Meshtastic Nodes", count: mesh.directNodes.count,
-                        label: "Encrypted to that radio's key, but radio names and who talks to whom are visible on air.",
-                        manage: ManageKey(label: "Manage Meshtastic", id: "drawer-manage-nodes", action: manageMesh)) {
-                    if !mesh.isOn {
-                        note("Turn on the Meshtastic radio in Settings to message other radios.")
-                    } else {
+                    if mesh.isOn {
                         let heard = mesh.directNodes.count
                         row(icon: "person.2.wave.2", title: "Radios heard",
                             subtitle: heard == 0 ? "No other radios heard yet" : "\(heard) \(heard == 1 ? "radio" : "radios")",

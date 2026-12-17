@@ -5,6 +5,7 @@ import Foundation
 @MainActor
 enum ReadReceipts {
     /// Reports the newest received messages not yet reported, by radio and relays (whichever are on).
+    /// With Radio only on, `online.isOn` is false, so a receipt goes by radio or not at all.
     /// Does nothing unless this phone has receipts on for the group. Nothing is queued: a receipt no
     /// route takes is dropped, so it never goes out later, when it would say the wrong time.
     static func send(for group: ChatGroup, groups: GroupModel, online: OnlineModel, mesh: MeshtasticModel) {

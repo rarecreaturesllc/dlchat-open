@@ -226,7 +226,7 @@ struct AddContactView: View {
         case .short(let link):
             finding = true
             guard let fetched = await direct.fetchInvite(link) else {
-                problem = "Couldn't find that invite online. It may have been used or expired, or the connection is down. Try again, or scan their QR code."
+                problem = direct.radioOnly ? "Radio only is on, so the invite can't be looked up online. Turn Radio only off in Settings, or scan their QR code." : "Couldn't find that invite online. It may have been used or expired, or the connection is down. Try again, or scan their QR code."
                 return
             }
             invite = fetched

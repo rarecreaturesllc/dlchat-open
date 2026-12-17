@@ -2,6 +2,14 @@ import XCTest
 @testable import DLCore
 
 final class MeshMapTests: XCTestCase {
+    func testInvalidCoordinateTypesDoNotInventPositions() throws {
+        for raw in ["true", "18446744073709551615", "1.5"] {
+            let json = #"{"42":{"latitude":\#(raw),"longitude":10000000}}"#
+            let node = try XCTUnwrap(MeshMap.parseWorldwide(Data(json.utf8))?.first)
+            XCTAssertFalse(node.hasLocation, raw)
+        }
+    }
+
     func testParsesWorldwideNodesAndSkipsBadOnes() throws {
         let json = """
         {"1000789369":{"longName":"Meshtastic d579","shortName":"d579","hwModel":"RAK4631","latitude":527695872,"longitude":136577024,
@@ -27,6 +35,29 @@ final class MeshMapTests: XCTestCase {
         XCTAssertFalse(node.longName.contains("\n"))
         XCTAssertLessThanOrEqual(node.longName.count, 40)
         XCTAssertEqual(MeshNode(num: 0xBEEF, source: .radio).displayName, "Meshtastic beef")
+    }
+
+    func testOppositePointsHaveAFiniteDistance() {
+        let distance = MeshMap.distance(fromLat: 0.08, lon: 20, toLat: -0.08, lon: -160)
+        XCTAssertEqual(distance, Double.pi * 6_371_000, accuracy: 1)
+    }
+
+    func testInvalidLatitudeDoesNotPlaceANodeOnTheMap() throws {
+        let json = """
+        {"1":{"latitude":900000001,"longitude":1200000000},
+         "2":{"latitude":-900000000,"longitude":1800000000}}
+        """
+        let nodes = try XCTUnwrap(MeshMap.parseWorldwide(Data(json.utf8)))
+        XCTAssertFalse(try XCTUnwrap(nodes.first { $0.num == 1 }).hasLocation)
+        XCTAssertTrue(try XCTUnwrap(nodes.first { $0.num == 2 }).hasLocation)
+
+        var position = Meshtastic.Writer()
+        position.fixed32(field: 1, UInt32(bitPattern: Int32(-900_000_001)))
+        position.fixed32(field: 2, 1_200_000_000)
+        let fields = try XCTUnwrap(Meshtastic.Reader.fields(position.data))
+        let (lat, lon) = Meshtastic.coordinates(fields)
+        XCTAssertNil(lat)
+        XCTAssertNil(lon)
     }
 
     func testDistanceAndBearing() {

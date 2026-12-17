@@ -45,25 +45,14 @@ test app with no crash log. `scripts/test-app.sh` gives each run its own simulat
 
 Gate A (engineering complete) is not Gate B (ready for release).
 
-## Releasing (TestFlight only)
+## Releasing
 
-The App Store is blocked: an FCC attorney review of encrypted radio traffic and an independent
-cryptographer review are still open (`docs/launch-blockers.md` rows 5 and 6, also 1 and 7). So when
-The owner says DLChat is good for release ("push it to Apple", "ship it", "release it"), that message
-is his approval for a **TestFlight** release, run end to end without asking:
-
-1. Merge the open PRs he named into feat/dlchat-foundation (only the ones he named), and work in a fresh worktree off origin/feat/dlchat-foundation.
-2. Check `docs/data-inventory.md` covers any new data flow (relays, Tor, radio); if not, record it
-   there and tell him.
-3. `zsh -ic 'cd <worktree> && ./release.sh --live'` takes the next build number, archives, and
-   uploads to TestFlight through `Config/ExportOptions-TestFlight.plist` (export compliance is
-   answered by `ITSAppUsesNonExemptEncryption = NO` in `Config/Info-extra.plist`).
-4. Commit the bumped project as "Build N", open a PR and merge it. Tell him one line: the build
-   number, that it's on TestFlight, and that the App Store waits on the FCC attorney and
-   cryptographer reviews.
-
-`./release.sh --track production` refuses and lists those open rows. When they clear, add an App
-Store lane (the `one-command-release` skill) instead of submitting by hand.
+Use this repository for DLChat releases. Confirm the intended App Store Connect
+listing, data inventory, version and build before submitting. Run `./release.sh`
+to archive. With explicit approval, use `--live` for TestFlight or
+`--live --track production` to also submit for review via Fastlane.
+Keep credentials outside the repository. Preserve existing queued submissions
+unless replacement is authorized.
 
 ## Model Routing and Sub-Agents
 

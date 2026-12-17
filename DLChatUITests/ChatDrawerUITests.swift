@@ -24,12 +24,12 @@ final class ChatDrawerUITests: XCTestCase {
         return app
     }
 
-    func testChatOpensOnTheDrawerWithFourSections() throws {
+    func testChatOpensOnTheDrawerWithThreeSections() throws {
         let app = launch()
         app.buttons["Chat"].tap()
         XCTAssertTrue(app.buttons["drawer-add-contact"].waitForExistence(timeout: 5))
         // The drawer is a lazy List: lower section headers exist only once scrolled on screen.
-        for key in ["groups", "direct", "public", "nodes"] {
+        for key in ["groups", "direct", "public"] {
             let header = app.buttons["drawer-section-\(key)"]
             for _ in 0..<4 where !header.waitForExistence(timeout: 2) { app.swipeUp() }
             XCTAssertTrue(header.exists, "section \(key)")
@@ -122,13 +122,12 @@ final class ChatDrawerUITests: XCTestCase {
         XCTAssertTrue(app.buttons["drawer-group-Demo group"].waitForExistence(timeout: 5))
     }
 
-    /// Every section has its own Manage key, shown even while the section is empty or folded; the two
-    /// Meshtastic sections share one screen.
+    /// Every section has its own Manage key, shown even while the section is empty or folded.
     func testEverySectionHasItsOwnManageKey() throws {
         let app = launch()
         app.buttons["Chat"].tap()
         for (id, label) in [("drawer-manage-groups", "Manage groups"), ("drawer-manage-direct", "Manage Internet Messages"),
-                            ("drawer-manage-public", "Manage Meshtastic"), ("drawer-manage-nodes", "Manage Meshtastic")] {
+                            ("drawer-manage-public", "Manage Meshtastic")] {
             let key = app.buttons[id]
             for _ in 0..<4 where !key.waitForExistence(timeout: 2) { app.swipeUp() }
             XCTAssertTrue(key.exists, id)
@@ -152,7 +151,7 @@ final class ChatDrawerUITests: XCTestCase {
 
     func testMeshManageOffersStatusAndHistoryAndKeepsTheRadioOff() throws {
         let app = launch()
-        app.openManage("drawer-manage-nodes")
+        app.openManage("drawer-manage-public")
         XCTAssertTrue(app.staticTexts["mesh-manage-status"].waitForExistence(timeout: 10))
         XCTAssertEqual(app.staticTexts["mesh-manage-status"].label, "Radio off", "managing never turns the radio on")
         XCTAssertTrue(app.descendants(matching: .any)["mesh-history"].exists)

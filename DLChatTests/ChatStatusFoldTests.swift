@@ -16,6 +16,9 @@ final class ChatStatusFoldTests: XCTestCase {
         XCTAssertEqual(ChatStatusFold(relays: .connecting, radio: .active).summary, "Radio active · relay connecting")
         XCTAssertEqual(ChatStatusFold(relays: .connecting, radio: .connecting).summary, "Relay and radio connecting")
         XCTAssertEqual(ChatStatusFold(relays: .off, radio: nil).summary, "Online chat is off")
+        // Radio only: said plainly, not as "online chat is off".
+        XCTAssertEqual(ChatStatusFold(relays: .off, radio: .active, radioOnly: true).summary, "Radio active · internet off (Radio only)")
+        XCTAssertEqual(ChatStatusFold(relays: .off, radio: nil, radioOnly: true).summary, "Internet off (Radio only)")
     }
 
     func testRelayParts() {

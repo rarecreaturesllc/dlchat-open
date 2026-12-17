@@ -167,8 +167,10 @@ struct ModeSwitch: View {
 struct TabSlider: View {
     @Binding var selection: Int
     let labels: [String]
+    /// Tabs that show a small dot: something new is waiting there.
+    var dots: Set<Int> = []
     var body: some View {
-        DLSegments(selection: $selection, options: Array(labels.indices)) { labels[$0] }
+        DLSegments(selection: $selection, options: Array(labels.indices), dots: dots) { labels[$0] }
     }
 }
 
@@ -177,6 +179,8 @@ struct TabSlider: View {
 struct DLSegments<Value: Hashable>: View {
     @Binding var selection: Value
     let options: [Value]
+    /// Options marked with a small dot (something new there).
+    var dots: Set<Value> = []
     let title: (Value) -> String
     @Namespace private var highlight
     @Environment(\.colorSchemeContrast) private var contrast
@@ -204,9 +208,15 @@ struct DLSegments<Value: Hashable>: View {
                                 RoundedRectangle.inner.fill(Color.dlText).padding(4).matchedGeometryEffect(id: "segment", in: highlight)
                             }
                         }
+                        .overlay(alignment: .topTrailing) {
+                            if dots.contains(option) {
+                                Circle().fill(Color.dlGo).frame(width: 8, height: 8).padding(8).accessibilityHidden(true)
+                            }
+                        }
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityValue(dots.contains(option) ? "New messages" : "")
                 .accessibilityAddTraits(selection == option ? .isSelected : [])
             }
         }

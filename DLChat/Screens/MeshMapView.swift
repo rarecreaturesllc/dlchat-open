@@ -11,6 +11,7 @@ final class MeshMapModel: NSObject, CLLocationManagerDelegate {
     private(set) var worldwide: [MeshNode] = []
     private(set) var loadingWorldwide = false
     private(set) var worldwideNote: String?
+    @ObservationIgnored private var worldwideTask: Task<Void, Never>?
     private(set) var here: CLLocation?
     private(set) var locationNote: String?
 
@@ -55,8 +56,21 @@ final class MeshMapModel: NSObject, CLLocationManagerDelegate {
 
     /// Downloads meshmap.net's list. Through Tor when Tor is on (fails closed while it starts); straight
     /// over the internet only when the person has turned Tor off.
+    /// Started from the button, and kept so Radio only can stop a download that is under way.
+    func startWorldwide(online: OnlineModel) {
+        worldwideTask = Task { await loadWorldwide(online: online) }
+    }
+
+    func cancelWorldwide() { worldwideTask?.cancel() }
+
+    /// Radio only changed. On: a download under way is cancelled at once. Off: its note is cleared.
+    func radioOnlyChanged(_ on: Bool) {
+        if on { cancelWorldwide() } else if !loadingWorldwide, worldwide.isEmpty { worldwideNote = nil }
+    }
+
     func loadWorldwide(online: OnlineModel) async {
         guard !loadingWorldwide else { return }
+        guard !online.radioOnly else { worldwideNote = "Radio only is on, so nothing is downloaded. Turn Radio only off in Settings first."; return }
         var port: UInt16?
         if online.torOn {
             guard online.isOn else { worldwideNote = "Worldwide radios download through Tor, which runs with online chat. Turn on online chat in Settings first."; return }
@@ -67,7 +81,8 @@ final class MeshMapModel: NSObject, CLLocationManagerDelegate {
         worldwideNote = online.torOn ? "Downloading through Tor…" : "Downloading without Tor…"
         defer { loadingWorldwide = false }
         guard let data = await RelayPool.download(MeshMap.worldwideURL, socksPort: port, isolation: "meshmap", maxBytes: MeshMap.maxWorldwideBytes) else {
-            worldwideNote = "Could not get the list from meshmap.net. Check the connection and try again."
+            worldwideNote = online.radioOnly ? "Radio only is on, so the download was stopped."
+                                             : "Could not get the list from meshmap.net. Check the connection and try again."
             return
         }
         guard let nodes = await Task.detached(operation: { MeshMap.parseWorldwide(data) }).value else {
@@ -164,7 +179,9 @@ struct MeshMapView: View {
         }
         .scrollDismissesKeyboard(.interactively)
         .onAppear { if map.locationAllowed { map.useLocation() } }
-        .onDisappear { map.stop() }
+        // Leaving the map also stops a list download under way, so none outlives the screen that could stop it.
+        .onDisappear { map.stop(); map.cancelWorldwide() }
+        .onChange(of: online.radioOnly) { _, on in map.radioOnlyChanged(on) }
         .sheet(item: $selected) { node in
             MeshNodeDetail(node: node, distance: map.distance(to: node), bearing: map.bearing(to: node), miles: miles) { selected = nil }
         }
@@ -249,6 +266,7 @@ struct MeshMapView: View {
     }
 
     private var streetNote: String {
+        if online.radioOnly { return "Radio only is on, so the street map is not downloaded. Turn Radio only off in Settings to see streets." }
         if !online.torOn { return "The street map loads only through Tor, and Tor is off. Turn it on in Settings to see streets." }
         if !online.isOn { return "The street map loads through Tor, which runs with online chat. Turn on online chat in Settings to see streets." }
         return "Connecting to Tor. The street map appears once it is ready."
@@ -434,7 +452,7 @@ struct MeshMapView: View {
             Text(map.worldwideNote ?? "Download meshmap.net's public list of radios that share their location over the internet (about 4 MB). Through Tor when Tor is on, so meshmap.net does not see your address.")
                 .font(.dl(.subheadline)).foregroundStyle(Color.dlSoft)
             Button(map.loadingWorldwide ? "Downloading…" : (map.worldwide.isEmpty ? "Load worldwide radios" : "Refresh worldwide radios")) {
-                Task { await map.loadWorldwide(online: online) }
+                map.startWorldwide(online: online)
             }
             .buttonStyle(.dlSecondary).disabled(map.loadingWorldwide)
             .accessibilityIdentifier("meshmap-load-world")

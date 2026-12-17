@@ -1,0 +1,27 @@
+default_platform(:ios)
+
+platform :ios do
+  desc "Submit the uploaded DLChat build using its prepared App Store listing"
+  lane :submit do |options|
+    version = options[:version].to_s
+    number = options[:number].to_s
+    UI.user_error!("Pass the exact version and build") unless version.match?(/\A\d+(\.\d+){1,2}\z/) && number.match?(/\A\d+\z/)
+    key = app_store_connect_api_key(
+      key_id: ENV.fetch("ASC_KEY_ID"),
+      issuer_id: ENV.fetch("ASC_ISSUER_ID"),
+      key_filepath: File.expand_path(ENV.fetch("ASC_KEY_PATH"))
+    )
+    FastlaneCore::BuildWatcher.wait_for_build_processing_to_be_complete(
+      app_id: "6831788539", platform: "IOS", app_version: version,
+      build_version: number, poll_interval: 30, timeout_duration: 1800,
+      return_spaceship_testflight_build: false
+    )
+    deliver(
+      api_key: key, app_identifier: "com.harrisonfischberg.dlchat",
+      app_version: version, build_number: number,
+      skip_binary_upload: true, skip_metadata: true, skip_screenshots: true,
+      reject_if_possible: false, submit_for_review: true,
+      precheck_include_in_app_purchases: false, force: true
+    )
+  end
+end

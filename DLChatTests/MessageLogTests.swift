@@ -82,6 +82,23 @@ final class MessageLogTests: XCTestCase {
         }
     }
 
+    func testLateFailureCannotReleaseANewerRetry() throws {
+        let (book, group) = try makeBook()
+        let message = try read("test", book: book, group: group)
+        try book.recordSent(message, group: group, room: "", via: "queued", relays: 0)
+        let row = try XCTUnwrap(book.queuedMessages(groupID: group.id).first)
+        let failed = QueuedDelivery(queued: row, sent: message, via: "online-direct", relays: 0)
+        XCTAssertTrue(try book.claimRetry(row, sentID: failed.sentID))
+        XCTAssertNil(try book.finishQueued(failed))
+        XCTAssertTrue(try book.claimRetry(row, sentID: "newer"))
+
+        XCTAssertNil(try book.finishQueued(failed))
+        XCTAssertTrue(try book.queuedMessages(groupID: group.id).isEmpty)
+        let held = try XCTUnwrap(book.messages().first)
+        XCTAssertEqual(held.retryID, "newer")
+        XCTAssertEqual(held.via, "unconfirmed")
+    }
+
     // MARK: Duplicates
 
     func testHearingAMessageAgainIsLabelledWithTheFirstTime() throws {
@@ -586,6 +603,22 @@ final class MessageLogTests: XCTestCase {
     }
 
     // MARK: Retention
+
+    func testHistoryOffAfterClockRollbackKeepsOnlyPendingDelivery() {
+        let recorded = Date(timeIntervalSince1970: 1_800_000_000)
+        let now = recorded.addingTimeInterval(-3600)
+        var row = StoredMessage(id: "sample", groupID: UUID(), room: "", text: "sample",
+                                sentAt: recorded, recordedAt: recorded, repairedWord: nil, duress: false, timesHeard: 1)
+        XCTAssertTrue(Retention.off.expires(row, at: now))
+        XCTAssertFalse(Retention.day.expires(row, at: now))
+        row.outgoing = true
+        row.via = "online"
+        XCTAssertTrue(Retention.off.expires(row, at: now))
+        for state in ["queued", "unconfirmed"] {
+            row.via = state
+            XCTAssertFalse(Retention.off.expires(row, at: now))
+        }
+    }
 
     func testRetentionPurgesOnSchedule() throws {
         let (book, group) = try makeBook()

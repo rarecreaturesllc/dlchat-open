@@ -8,6 +8,8 @@ struct ChatStatusFold: Equatable {
     let relays: Part
     /// Nil while the radio is turned off: it has no line then.
     let radio: Part?
+    /// Radio only is on: the relays are off because DLChat is using no internet at all.
+    var radioOnly = false
 
     /// Something is wrong or needs the person (Tor failed, radio out of reach, Bluetooth off, …).
     /// The full lines then stay open and do not fold.
@@ -25,7 +27,7 @@ struct ChatStatusFold: Equatable {
         var phrases: [String] = []
         if !active.isEmpty { phrases.append(active.joined(separator: " and ") + " active") }
         if !connecting.isEmpty { phrases.append(connecting.joined(separator: " and ") + " connecting") }
-        if relays == .off { phrases.append("online chat is off") }
+        if relays == .off { phrases.append(radioOnly ? "internet off (Radio only)" : "online chat is off") }
         let text = phrases.joined(separator: " · ")
         return text.prefix(1).uppercased() + text.dropFirst()
     }
@@ -69,7 +71,8 @@ struct ChatStatusHeader: View {
                                           torFailed: online.torFailed, connected: online.connected),
             radio: ChatStatusFold.radio(isOn: mesh.isOn, problem: mesh.problem, licensed: mesh.licensed, applying: mesh.applying,
                                         regionUnset: mesh.regionUnset, status: mesh.status, isMine: mesh.isMine,
-                                        letGoByHand: mesh.letGoByHand))
+                                        letGoByHand: mesh.letGoByHand),
+            radioOnly: online.radioOnly)
     }
 
     var body: some View {
@@ -117,7 +120,7 @@ struct ChatStatusHeader: View {
             .accessibilityHint("Shows relay and radio details")
             .accessibilityIdentifier("chat-status-summary")
             Spacer(minLength: DLSpace.xs)
-            if !online.isOn { turnOnButton }
+            if !online.wantsOnline, !online.radioOnly { turnOnButton }
         }
         .transition(.opacity)
     }
@@ -148,12 +151,14 @@ struct ChatStatusHeader: View {
     private var relayLine: some View {
         HStack(alignment: .firstTextBaseline, spacing: DLSpace.xs) {
             dot(relayColor)
-            Text(relayText.uppercased()).dlCaps(.caption).accessibilityLabel(relayText).foregroundStyle(online.torFailed && online.torOn ? Color.dlWarn : Color.dlSoft)
+            Text(relayText.uppercased()).dlCaps(.caption).accessibilityLabel(relayText).foregroundStyle(online.isOn && online.torFailed && online.torOn ? Color.dlWarn : Color.dlSoft)
                 .fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: DLSpace.xs)
-            if !online.isOn {
+            if online.radioOnly {
+                EmptyView()  // "Turn on" would not connect anything: Radio only is turned off under ^ or in Settings
+            } else if !online.wantsOnline {
                 turnOnButton
-            } else if online.torOn, online.torFailed {
+            } else if online.isOn, online.torOn, online.torFailed {
                 Button("Try again") { Haptics.tap(); online.retryTor() }.font(.dl(.footnote, .semibold)).foregroundStyle(Color.dlGo)
                     .frame(minHeight: DLSize.control).accessibilityIdentifier("tor-retry")
             }
@@ -193,6 +198,7 @@ struct ChatStatusHeader: View {
 
     private var relayText: String {
         // Says which route this is (relays) and whether Tor carries it, so it reads apart from the radio line.
+        if online.radioOnly { return "Relays · off (Radio only). Nothing is sent or received online." }
         guard online.isOn else { return "Relays · Online chat is off" }
         if online.torOn, online.torPort == nil {
             return online.torFailed ? "Relays · Tor could not connect. Nothing is sent online." : "Relays · connecting to Tor \(online.torProgress)%"

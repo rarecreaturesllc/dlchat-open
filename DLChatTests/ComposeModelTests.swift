@@ -460,14 +460,17 @@ final class ComposeModelTests: XCTestCase {
 
     func testSentEchoOnlyMatchesTheSameTextSoonAfter() {
         var echo = SentEcho()
-        let start = Date(timeIntervalSince1970: 1000)
+        let start = ContinuousClock.now
         XCTAssertFalse(echo.isEcho("", now: start), "nothing sent yet")
         echo.sent("hello porch", now: start)
-        XCTAssertTrue(echo.isEcho("hello porch", now: start.addingTimeInterval(1)))
-        XCTAssertTrue(echo.isEcho(" hello porch ", now: start.addingTimeInterval(1)))
-        XCTAssertFalse(echo.isEcho("hello", now: start.addingTimeInterval(1)))
-        XCTAssertFalse(echo.isEcho("", now: start.addingTimeInterval(1)))
-        XCTAssertFalse(echo.isEcho("hello porch", now: start.addingTimeInterval(SentEcho.window + 1)), "sending it again later is fine")
+        XCTAssertFalse(echo.isEcho("hello porch", now: start - .seconds(1)))
+        XCTAssertTrue(echo.isEcho("hello porch", now: start))
+        XCTAssertFalse(echo.isEcho("hello porch", now: start + SentEcho.window))
+        XCTAssertTrue(echo.isEcho("hello porch", now: start + .seconds(1)))
+        XCTAssertTrue(echo.isEcho(" hello porch ", now: start + .seconds(1)))
+        XCTAssertFalse(echo.isEcho("hello", now: start + .seconds(1)))
+        XCTAssertFalse(echo.isEcho("", now: start + .seconds(1)))
+        XCTAssertFalse(echo.isEcho("hello porch", now: start + SentEcho.window + .seconds(1)), "sending it again later is fine")
     }
 }
 

@@ -5,17 +5,19 @@ import Foundation
 /// emptied it, so the sent text "stays". A write of the same text just after sending is that echo.
 struct SentEcho {
     private var text = ""
-    private var at = Date.distantPast
+    // Wall-clock corrections must not extend the suppression window.
+    private var at: ContinuousClock.Instant?
     /// A short window for the keyboard to finish writing back.
-    static let window: TimeInterval = 3
+    static let window: Duration = .seconds(3)
 
-    mutating func sent(_ text: String, now: Date = .now) {
+    mutating func sent(_ text: String, now: ContinuousClock.Instant = .now) {
         self.text = text.trimmingCharacters(in: .whitespacesAndNewlines)
         at = now
     }
 
-    func isEcho(_ text: String, now: Date = .now) -> Bool {
-        !self.text.isEmpty && now.timeIntervalSince(at) < Self.window
+    func isEcho(_ text: String, now: ContinuousClock.Instant = .now) -> Bool {
+        guard let at, now >= at else { return false }
+        return !self.text.isEmpty && at.duration(to: now) < Self.window
             && text.trimmingCharacters(in: .whitespacesAndNewlines) == self.text
     }
 

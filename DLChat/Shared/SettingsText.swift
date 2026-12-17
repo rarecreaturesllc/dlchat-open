@@ -18,7 +18,6 @@ enum SettingsText {
         "The app PIN only guards the screen. It adds no encryption: your messages are sealed the same way with or without it.",
         "Forensic recovery. A wipe drops the key and deletes the files, but we cannot rule out that someone with lab tools recovers traces from the phone's storage.",
         "Radio rules. Encrypted traffic may be prohibited on some radio services.",
-        "Independent review: the design has not been checked by an outside cryptographer.",
     ]
 
     static let exportNote = "Export writes your received messages as plain text. Once shared, they are no longer encrypted and no longer erased by retention or wipe. Phrases are never included."
@@ -29,6 +28,8 @@ enum SettingsText {
     static let debugLogsNote = "Send anonymously seals it so only the developer can read it and posts it through Tor: no email or internet address goes with it, so the developer cannot reply unless you write a contact in it. Send by email opens your email app, which shows your address. " + reportHolds
 
     static let debugLogsOfflineNote = "To send anonymously, turn on Send and receive online with Hide my internet address (Tor) above. Send by email opens your email app, which shows your address. " + reportHolds
+
+    static let debugLogsRadioOnlyNote = "Radio only is on, so nothing can be sent anonymously. Turn Radio only off above first. Send by email opens your email app, which uses the internet and shows your address. " + reportHolds
 
     static let debugLogsNoEmailApp = "No email app opened. The report is copied for a short time: paste it into an email to \(SupportMail.address)."
 

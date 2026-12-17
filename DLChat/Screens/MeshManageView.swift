@@ -36,7 +36,7 @@ struct MeshManageView: View {
                     .listRowBackground(Color.dlNight).accessibilityIdentifier("mesh-settings")
                 } footer: {
                     footer(mesh.canChangeSettings
-                           ? "Written to your radio, which restarts for a moment. Shown as usable only for a radio you confirmed is yours."
+                           ? "Pick as many settings as you like; Done writes them to your radio together, and it restarts once. Shown as usable only for a radio you confirmed is yours."
                            : mesh.settingsBlocker ?? "")
                 }
 

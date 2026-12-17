@@ -53,10 +53,17 @@ public enum MeshMap {
     }
 
     /// Meshtastic stores coordinates as degrees times 10^7. Zero means "no position".
-    static func degrees(_ e7: Int64?) -> Double? {
+    static func degrees(_ e7: Int64?, limit: Double) -> Double? {
         guard let e7, e7 != 0 else { return nil }
         let d = Double(e7) / 1e7
-        return abs(d) <= 180 ? d : nil
+        return abs(d) <= limit ? d : nil
+    }
+
+    // NSNumber also bridges JSON booleans and can wrap oversized integers on conversion.
+    private static func coordinate(_ raw: Any?, limit: Double) -> Double? {
+        guard let number = raw as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
+              let value = Int64(exactly: number) else { return nil }
+        return degrees(value, limit: limit)
     }
 
     /// meshmap.net's nodes.json: `{ "<num>": { longName, shortName, hwModel, latitude, longitude, seenBy: { topic: unixTime } } }`.
@@ -66,8 +73,8 @@ public enum MeshMap {
               let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
         return root.compactMap { key, value -> MeshNode? in
             guard let num = UInt32(key), let n = value as? [String: Any] else { return nil }
-            let lat = degrees((n["latitude"] as? NSNumber)?.int64Value)
-            let lon = degrees((n["longitude"] as? NSNumber)?.int64Value)
+            let lat = coordinate(n["latitude"], limit: 90)
+            let lon = coordinate(n["longitude"], limit: 180)
             let seen = (n["seenBy"] as? [String: Any])?.values.compactMap { ($0 as? NSNumber)?.doubleValue }.max()
             return MeshNode(num: num, longName: n["longName"] as? String ?? "", shortName: n["shortName"] as? String ?? "",
                             latitude: lat, longitude: lon == nil || lat == nil ? nil : lon,
@@ -84,7 +91,9 @@ public enum MeshMap {
         let p1 = lat1 * .pi / 180, p2 = lat2 * .pi / 180
         let dp = p2 - p1, dl = (lon2 - lon1) * .pi / 180
         let a = sin(dp / 2) * sin(dp / 2) + cos(p1) * cos(p2) * sin(dl / 2) * sin(dl / 2)
-        return 2 * r * atan2(sqrt(a), sqrt(1 - a))
+        // At antipodes rounding can put the haversine just outside [0, 1].
+        let bounded = min(max(a, 0), 1)
+        return 2 * r * atan2(sqrt(bounded), sqrt(1 - bounded))
     }
 
     /// Initial bearing in degrees clockwise from north, 0 up to 360.
@@ -140,8 +149,8 @@ extension Meshtastic {
 
     /// Position { latitude_i: sfixed32 = 1, longitude_i: sfixed32 = 2 } as degrees.
     public static func coordinates(_ position: [Field]) -> (Double?, Double?) {
-        let lat = MeshMap.degrees(position.fixed32(1).map { Int64(Int32(bitPattern: $0)) })
-        let lon = MeshMap.degrees(position.fixed32(2).map { Int64(Int32(bitPattern: $0)) })
+        let lat = MeshMap.degrees(position.fixed32(1).map { Int64(Int32(bitPattern: $0)) }, limit: 90)
+        let lon = MeshMap.degrees(position.fixed32(2).map { Int64(Int32(bitPattern: $0)) }, limit: 180)
         return lat == nil || lon == nil ? (nil, nil) : (lat, lon)
     }
 

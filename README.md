@@ -109,9 +109,9 @@ More detail: [`SECURITY_REVIEW.md`](SECURITY_REVIEW.md), [`docs/data-inventory.m
 
 ## Status
 
-Beta, version 1.1, distributed through TestFlight. Not on the App Store. The legal questions about
-sending encrypted traffic over radio are still open (see
-[`docs/launch-blockers.md`](docs/launch-blockers.md)).
+This is the source for DLChat 1.5 for iPhone. Radio only pauses internet messaging
+while you use the mesh. This version also improves draft recovery, retries and
+batching of radio settings. Use encrypted radio traffic only where permitted.
 
 ## Building
 

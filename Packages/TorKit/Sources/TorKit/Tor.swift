@@ -19,7 +19,10 @@ public final class Tor: @unchecked Sendable {
     /// `progress` gets the bootstrap percentage on the way.
     public func start(dataDirectory: URL, timeout: Duration = .seconds(120),
                       progress: @escaping @Sendable (Int) -> Void = { _ in }) async throws -> UInt16 {
+        // A start cancelled before it got here (Tor turned off, Radio only) must not switch the network on.
+        try Task.checkCancellation()
         try await run { try self.launchIfNeeded(dataDirectory: dataDirectory) }
+        try Task.checkCancellation()
         try await run { try self.expectOK("SETCONF DisableNetwork=0") }
         let deadline = ContinuousClock.now + timeout
         while true {

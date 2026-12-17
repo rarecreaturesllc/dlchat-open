@@ -82,7 +82,17 @@ final class ChatUITests: XCTestCase {
         let relays = app.switches["route-relays"]
         relays.switches.firstMatch.tap()
         XCTAssertEqual(relays.value as? String, "0")
+        // Relays off is Radio only, for the whole app, and the sheet says so.
+        XCTAssertTrue(summary.label.contains("Radio only: the internet is off"), summary.label)
+        let note = app.staticTexts["route-note"]
+        XCTAssertTrue(note.label.contains("DLChat uses no internet at all"), note.label)
         app.buttons["Done"].tap()
+        // It is kept when the chat is left and opened again, and the chat's status line says it.
+        app.buttons["chat-back"].tap()
+        app.openDemoGroupFromDrawer()
+        let status = app.buttons["chat-status-summary"]
+        XCTAssertTrue(status.waitForExistence(timeout: 10))
+        XCTAssertTrue(status.label.contains("Radio only"), status.label)
         let field = app.textFields["chat-field"]
         field.tap()
         field.typeText(" test")

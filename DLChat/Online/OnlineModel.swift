@@ -34,6 +34,10 @@ final class OnlineModel {
     private(set) var torProgress = 0
     private(set) var torPort: UInt16?
     private(set) var torFailed = false
+    /// Radio only (owner decision 2026-11-15): while on, DLChat uses no internet at all. Every relay socket is
+    /// closed, Tor's network is paused, and nothing is sent, received, queued out or downloaded online, for
+    /// group chats, Internet Messages and the map alike. Saved, so it holds across launches until turned off.
+    private(set) var radioOnly: Bool
 
     @ObservationIgnored private let groups: GroupModel
     @ObservationIgnored private let defaults: UserDefaults
@@ -44,6 +48,12 @@ final class OnlineModel {
     @ObservationIgnored private var active = false
     /// Counts messages newly stored from any carrier, so RootView can show the in-app banner.
     private(set) var arrivals = 0
+    /// The group the newest arrival was for, so the banner can name it and open it.
+    private(set) var lastArrivalGroup: UUID?
+    /// Messages that came in for each group while its chat was not showing. Memory only: nothing new on disk.
+    private(set) var unread: [UUID: Int] = [:]
+    /// The group whose chat is on screen: its messages are not counted as unread.
+    var openGroup: UUID? { didSet { if let openGroup { unread[openGroup] = nil } } }
     /// Leaving the screen keeps relays open this long (iOS allows about 30 seconds), so a quick reply still notifies.
     static let backgroundGrace: Duration = .seconds(25)
     @ObservationIgnored private var graceTask: Task<Void, Never>?
@@ -58,8 +68,12 @@ final class OnlineModel {
     /// False while the iPhone is locked. Tests replace it.
     @ObservationIgnored var canReadKeys: () -> Bool = { UIApplication.shared.isProtectedDataAvailable }
     @ObservationIgnored private var torStarting = false
+    /// The start in flight, so it can be cancelled the moment Tor is no longer wanted.
+    @ObservationIgnored private var torTask: Task<Void, Never>?
     /// Bumped whenever Tor is turned off or wiped, so a start that finishes late is ignored.
     @ObservationIgnored private var torRun = 0
+    /// Internet Messages asked for Tor (`requestTor`), so a start that went stale is made again for them.
+    @ObservationIgnored private var torAsked = false
     @ObservationIgnored private var flushing = false
     @ObservationIgnored private var flushRequested = false
     @ObservationIgnored private var pendingDelivery: QueuedDelivery?
@@ -70,6 +84,7 @@ final class OnlineModel {
     static let torDirectory = URL.applicationSupportDirectory.appending(path: "tor", directoryHint: .isDirectory)
 
     static let enabledKey = "online.enabled", relaysKey = "online.relays", syncKey = "online.lastSync", cloudKey = "online.cloud", torKey = "online.tor"
+    static let radioOnlyKey = "online.radioOnly"
 
     init(groups: GroupModel, defaults: UserDefaults = .standard, torStart: TorStart? = nil) {
         self.groups = groups
@@ -85,6 +100,7 @@ final class OnlineModel {
         }
         torOn = defaults.object(forKey: Self.torKey) == nil ? true : defaults.bool(forKey: Self.torKey)
         enabled = defaults.object(forKey: Self.enabledKey) as? Bool
+        radioOnly = defaults.bool(forKey: Self.radioOnlyKey)
         let saved = defaults.stringArray(forKey: Self.relaysKey)?.filter { !Self.refusingRelays.contains($0) }
         relays = saved.flatMap { $0.isEmpty ? nil : $0 } ?? Self.defaultRelays
         defaults.removeObject(forKey: Self.syncKey)  // older builds kept the last sync time in plain settings
@@ -142,7 +158,12 @@ final class OnlineModel {
         try? groups.vault.setSecret(Data(String(Date().timeIntervalSince1970).utf8), account: Self.syncKey)
     }
 
-    var isOn: Bool { enabled == true }
+    /// Online group chat may use the internet right now: turned on, and Radio only is not holding it closed.
+    /// Every online path (relay sockets, sends, receipts, the queue, support reports, the map) asks this.
+    var isOn: Bool { enabled == true && !radioOnly }
+
+    /// Online group chat is turned on in Settings, whether or not Radio only is holding it closed.
+    var wantsOnline: Bool { enabled == true }
 
     // MARK: Settings
 
@@ -150,6 +171,31 @@ final class OnlineModel {
         enabled = on
         defaults.set(on, forKey: Self.enabledKey)
         refresh()
+    }
+
+    /// Radio only on: closes every relay socket and pauses Tor at once. Off: connects again, and messages
+    /// that were waiting go out.
+    func setRadioOnly(_ on: Bool) {
+        guard on != radioOnly else { return }
+        radioOnly = on
+        defaults.set(on, forKey: Self.radioOnlyKey)
+        if on {
+            torFailed = false
+            stopTor()
+        }
+        refresh()
+    }
+
+    /// Tor is no longer wanted (turned off, Radio only, wipe): forget its port, cancel a start in flight and
+    /// pause its network. A cancelled start pauses once more as it ends (`settleStaleTor`), in case its
+    /// "network on" reached Tor after this pause.
+    private func stopTor() {
+        torRun += 1
+        torAsked = false
+        torPort = nil
+        torProgress = 0
+        torTask?.cancel()
+        Task { await Tor.shared.pause() }
     }
 
     /// wss, or plain ws only to this phone, a home network or an onion address (Tor encrypts that
@@ -180,12 +226,7 @@ final class OnlineModel {
         torOn = on
         defaults.set(on, forKey: Self.torKey)
         torFailed = false
-        if !on {
-            torRun += 1
-            torPort = nil
-            torProgress = 0
-            Task { await Tor.shared.pause() }
-        }
+        if !on { stopTor() }
         refresh()
     }
 
@@ -195,26 +236,38 @@ final class OnlineModel {
         torFailed = false
         torProgress = 0
         let myRun = torRun
-        Task { [weak self] in
+        torTask = Task { [weak self] in
             guard let self else { return }
             do {
-                let port = try await torStart { [weak self] p in Task { @MainActor in self?.torProgress = p } }
+                let port = try await torStart { [weak self] p in
+                    Task { @MainActor in if let self, self.torRun == myRun { self.torProgress = p } }
+                }
                 torStarting = false
-                // Turned off or wiped while connecting: this start is stale.
-                guard torOn, myRun == torRun else { return }
+                // Turned off, Radio only or wiped while connecting: this start is stale.
+                guard torOn, !radioOnly, myRun == torRun else { await settleStaleTor(); return }
                 torPort = port
+                torAsked = false
             } catch {
                 torStarting = false
-                guard myRun == torRun else { return }
+                guard myRun == torRun else { await settleStaleTor(); return }
                 torFailed = true
             }
             refresh()
         }
     }
 
+    /// A Tor start that finished after it was no longer wanted. Its "network on" may have reached Tor after
+    /// the pause did, so pause again; if Tor is wanted once more by now, start afresh instead.
+    private func settleStaleTor() async {
+        await Tor.shared.pause()
+        guard !radioOnly, torOn else { return }
+        if torAsked { startTor() } else { refresh() }
+    }
+
     /// Internet Messages run only over Tor, even with no group or group online chat off: starts it if needed.
     func requestTor() {
-        guard torOn, torPort == nil, !torFailed else { return }
+        guard !radioOnly, torOn, torPort == nil, !torFailed else { return }
+        torAsked = true
         startTor()
     }
 
@@ -326,7 +379,8 @@ final class OnlineModel {
     /// `sentBy`: another carrier already took it (e.g. "radio"), so it is recorded that way rather
     /// than as waiting when no relay does.
     @discardableResult
-    /// `useRelays` false: the person chose the radio only (Chat's ^ menu), so nothing goes online.
+    /// `useRelays` false: every connected relay is switched off for this message (Chat's ^ menu), so it
+    /// does not go online. With Radio only on, `isOn` is false and nothing here reaches a relay at all.
     func send(wire: Data, keySet: KeySet, sentBy: String? = nil, useRelays: Bool = true, skipping: Set<String> = [],
               reservation: GroupModel.PendingSend? = nil) async -> Int {
         let wipes = groups.vault.wipesStarted
@@ -369,7 +423,7 @@ final class OnlineModel {
             accepted = await pool(for: keySet.groupID).publish(event, skipping: skipping)
             guard current else { return accepted }
             if !groups.loadFailed {
-                if cloudOn, let mailbox = event.tags.first?.last, await cloud.send(event, mailbox: mailbox) { accepted += 1 }
+                if isOn, cloudOn, let mailbox = event.tags.first?.last, await cloud.send(event, mailbox: mailbox) { accepted += 1 }
             }
             guard current else { return accepted }
         }
@@ -430,6 +484,7 @@ final class OnlineModel {
     /// Re-sends messages that were waiting for a connection, newly sealed. One flush at a time: each
     /// relay that connects asks for one, and overlapping flushes would send each message again.
     func flushQueue() async {
+        guard isOn else { return }
         guard !flushing else { flushRequested = true; return }
         flushing = true
         defer { flushing = false }
@@ -494,8 +549,8 @@ final class OnlineModel {
         // Tor may still be starting, or not started at all when there are no groups yet.
         if torPort == nil, !torStarting { startTor() }
         let deadline = ContinuousClock.now + .seconds(90)
-        while torPort == nil, torOn, !torFailed, ContinuousClock.now < deadline { try? await Task.sleep(for: .milliseconds(500)) }
-        guard torOn, let torPort else { return 0 }
+        while torPort == nil, torOn, !radioOnly, !torFailed, ContinuousClock.now < deadline { try? await Task.sleep(for: .milliseconds(500)) }
+        guard torOn, !radioOnly, let torPort else { return 0 }
         let pool = RelayPool()
         pool.connect(relays.compactMap(URL.init(string:)), via: torPort)
         let accepted = await pool.publish(event, timeout: .seconds(30))
@@ -571,17 +626,20 @@ final class OnlineModel {
             transient.append(StoredMessage(id: id, groupID: keySet.groupID, room: keySet.room, text: message.text,
                                            sentAt: message.sentAt, recordedAt: Date(), repairedWord: nil, duress: message.duress, timesHeard: 1,
                                            callSign: message.callSign, replyTo: message.replyTo?.fingerprint))
-            arrivals += 1
-            Notifier.newMessage()
+            arrived(in: keySet.groupID)
         } else {
             // Not saved (the store is locked): keep the sealed bytes and try again, and announce nothing yet.
             guard let result = groups.recordChat(message, from: keySet) else { return hold(wire) }
-            if result == .new {
-                arrivals += 1
-                Notifier.newMessage()
-            }
+            if result == .new { arrived(in: keySet.groupID) }
         }
         return true
+    }
+
+    private func arrived(in groupID: UUID) {
+        if openGroup != groupID { unread[groupID, default: 0] += 1 }
+        lastArrivalGroup = groupID
+        arrivals += 1
+        Notifier.newMessage()
     }
 
     /// Chat > long press > Delete on a message held only in memory (read once, or "Don't keep").
@@ -602,16 +660,19 @@ final class OnlineModel {
         if CloudCarrier.isConfigured { Task { await cloud.wipe() } }
         cloudOn = false
         torOn = true  // back to the default; online itself is off again until asked
+        radioOnly = false
         torRun += 1
+        torAsked = false
         torPort = nil
         torProgress = 0
         torFailed = false
+        torTask?.cancel()
         // Tor's cache holds which entry relay this phone uses; pause it and erase it (best effort).
         Task {
             await Tor.shared.pause()
             try? FileManager.default.removeItem(at: Self.torDirectory)
         }
-        [Self.enabledKey, Self.relaysKey, Self.syncKey, Self.cloudKey, Self.torKey].forEach(defaults.removeObject(forKey:))
+        [Self.enabledKey, Self.relaysKey, Self.syncKey, Self.cloudKey, Self.torKey, Self.radioOnlyKey].forEach(defaults.removeObject(forKey:))
         enabled = nil
         relays = Self.defaultRelays
         try? groups.vault.removeSecret(account: Self.syncKey)
@@ -622,6 +683,8 @@ final class OnlineModel {
         caughtUp = []
         pendingDelivery = nil
         flushRequested = false
+        unread = [:]
+        lastArrivalGroup = nil
         connected = 0
     }
 }

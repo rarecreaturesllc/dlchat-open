@@ -473,6 +473,22 @@ final class MeshtasticModelTests: XCTestCase {
         XCTAssertEqual(p.radio.adminCount - before, 3)
     }
 
+    func testSeveralPickedSettingsGoOutAsOneBatchAndDoNotUndoEachOther() throws {
+        let p = try phone(try Phrase.generate(words: 10), node: 0xA1) { $0.region = 3 }
+        p.mesh.setOn(true); p.mesh.choose(p.mesh.radios[0])
+        let before = p.radio.adminCount
+        var draft = MeshtasticModel.SettingsDraft()
+        draft.hops = 5; draft.txPower = 17; draft.okToMQTT = true
+        XCTAssertTrue(p.mesh.apply(draft))
+        XCTAssertEqual(p.radio.adminCount - before, 5, "one batch: begin, three LoRa changes, commit")
+        let lora = try XCTUnwrap(lastLoRaSent(p))
+        XCTAssertEqual(lora.lastVarint(8), 5)
+        XCTAssertEqual(lora.lastVarint(10), 17, "the last write still carries the earlier ones")
+        XCTAssertEqual(lora.lastVarint(105), 1)
+        XCTAssertEqual(lora.lastVarint(7), 3)
+        XCTAssertFalse(p.mesh.apply(MeshtasticModel.SettingsDraft()), "nothing picked: nothing sent")
+    }
+
     func testRadioSettingsWaitForThisIsMyRadio() async throws {
         let p = try phone(try Phrase.generate(words: 10), node: 0xA1) { $0.region = 1 }
         let mesh = MeshtasticModel(defaults: p.defaults, pickDelay: .zero) { p.radio }

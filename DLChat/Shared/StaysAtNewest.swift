@@ -51,5 +51,21 @@ struct StaysAtNewest<ID: Hashable>: ViewModifier {
         } else {
             proxy.scrollTo(newest, anchor: .bottom)
         }
+        settle(on: newest)
+    }
+
+    /// The first scroll can run before the new row exists in the lazy stack (a chat that Send has just opened
+    /// builds its list and receives the new message in the same pass), so it lands short and the bubble sits
+    /// below the fold. Scrolling again once the rows are laid out puts the newest message in view.
+    private func settle(on newest: ID) {
+        Task { @MainActor in
+            for delay in [Duration.milliseconds(50), .milliseconds(250)] {
+                try? await Task.sleep(for: delay)
+                if Task.isCancelled { return }
+                var instant = Transaction()
+                instant.disablesAnimations = true
+                withTransaction(instant) { proxy.scrollTo(newest, anchor: .bottom) }
+            }
+        }
     }
 }

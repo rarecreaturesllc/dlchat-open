@@ -65,6 +65,8 @@ final class DirectModel {
     private(set) var store = DirectStore()
     /// Counts new incoming messages, for RootView's banner.
     private(set) var arrivals = 0
+    /// The contact the newest arrival was from, so the banner can name them and open their chat.
+    private(set) var lastArrivalContact: UUID?
     /// A problem to show (Tor off, a relay unreachable), or nil.
     private(set) var problem: String?
     /// The contact whose chat is on screen: its messages are not counted as unread.
@@ -198,7 +200,11 @@ final class DirectModel {
         return nil
     }
 
-    private var canConnect: Bool { allowWithoutTor || port != nil }
+    /// Radio only is on: Internet Messages are closed, and screens say so instead of "try again".
+    var radioOnly: Bool { online.radioOnly }
+
+    /// Never while Radio only is on: then DLChat uses no internet at all.
+    private var canConnect: Bool { !online.radioOnly && (allowWithoutTor || port != nil) }
 
     func setActive(_ value: Bool) {
         active = value
@@ -208,6 +214,11 @@ final class DirectModel {
     /// Opens or closes listening to match contacts, invites, routes and Tor.
     func refresh() {
         guard active, hasAnything else { closeAll(); problem = nil; return }
+        guard !online.radioOnly else {
+            closeAll()
+            problem = "Radio only is on, so Internet Messages are paused. They wait here until you turn Radio only off in Settings."
+            return
+        }
         if !allowWithoutTor {
             guard online.torOn else {
                 closeAll()
@@ -335,6 +346,7 @@ final class DirectModel {
             store.pending.removeAll { $0.id == id }
             store.contacts.append(contact)
             remember(fingerprint)
+            lastArrivalContact = contact.id
             arrivals += 1
             let saved = save()
             Notifier.newMessage()
@@ -350,6 +362,7 @@ final class DirectModel {
             store.messages.append(DirectChatMessage(id: messageID, contactID: id, text: message.text, sentAt: message.sentAt,
                                                     recordedAt: Date(), outgoing: false, status: .received, via: via))
             if openContact != id { store.unread[id, default: 0] += 1 }
+            lastArrivalContact = id
             arrivals += 1
             Notifier.newMessage()
         }
@@ -374,6 +387,7 @@ final class DirectModel {
         let client = OnionRelayClient(socksPort: port)
         defer { client.close() }
         for relay in store.privateRelays {
+            guard canConnect else { return nil }
             let key = OwnQueue.newSigningKey()
             if let ids = await client.createQueue(relay: relay, publicKey: key.publicKey) {
                 return OwnQueue(relay: relay, recvID: ids.recv, sendID: ids.send, signingKey: key.privateKey)
@@ -384,13 +398,13 @@ final class DirectModel {
 
     /// Waits (up to 90 s) for Tor, so an invite can carry a private relay queue.
     private func waitForTor() async {
-        guard !allowWithoutTor else { return }
+        guard !allowWithoutTor, !online.radioOnly else { return }
         // Someone tapped Make invite or Connect: an earlier failed start is tried again, not left failed
         // until they find Settings (a friend's first Tor start on a new install can fail once).
         if online.torFailed { online.retryTor() }
         online.requestTor()
         let deadline = ContinuousClock.now + .seconds(90)
-        while online.torPort == nil, online.torOn, !online.torFailed, ContinuousClock.now < deadline {
+        while online.torPort == nil, online.torOn, !online.radioOnly, !online.torFailed, ContinuousClock.now < deadline {
             try? await Task.sleep(for: .milliseconds(500))
         }
     }
@@ -500,11 +514,13 @@ final class DirectModel {
         let client = sender ?? OnionRelayClient(socksPort: port)
         sender = client
         for item in store.outbox {
+            guard active, canConnect else { break }  // left the app, or Radio only came on, mid-flush
             var current = item
             if current.route.usesPrivate, let queue = current.queue, !current.sentPrivate {
                 current.sentPrivate = await client.send(current.envelope, to: queue)
             }
-            if current.route.usesPublic, !current.sentPublic,
+            // The private send can suspend while Radio only is enabled or Tor stops.
+            if active, canConnect, current.route.usesPublic, !current.sentPublic,
                let event = try? Direct.event(DirectEnvelope(bytes: current.envelope), mailbox: current.mailbox) {
                 let pool = RelayPool()
                 pool.connect(online.relays.compactMap(URL.init(string:)), via: port)
@@ -556,6 +572,7 @@ final class DirectModel {
         store = DirectStore()
         vault?.removeStore(named: Self.fileName)
         arrivals = 0
+        lastArrivalContact = nil
         problem = nil
         openContact = nil
     }
