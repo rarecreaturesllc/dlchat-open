@@ -1,0 +1,26 @@
+name: Swift checks
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: macos-26
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - name: Show toolchain
+        run: xcodebuild -version
+      - name: Fetch and verify Tor
+        run: sh scripts/fetch-tor.sh
+      - name: Run DLCore tests
+        run: swift test --package-path Packages/DLCore --disable-automatic-resolution
+      - name: Build app and run unit tests without live relay or UI tests
+        env:
+          DLCHAT_SIM_DEVICE: iPhone 16 Pro
+        run: sh scripts/test-app.sh -only-testing:DLChatTests -disableAutomaticPackageResolution
