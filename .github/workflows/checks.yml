@@ -9,7 +9,15 @@ permissions:
   contents: read
 
 jobs:
-  test:
+  core:
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run DLCore tests
+        run: swift test --package-path Packages/DLCore --disable-automatic-resolution
+
+  app:
     runs-on: macos-26
     timeout-minutes: 35
     steps:
@@ -18,9 +26,10 @@ jobs:
         run: xcodebuild -version
       - name: Fetch and verify Tor
         run: sh scripts/fetch-tor.sh
-      - name: Run DLCore tests
-        run: swift test --package-path Packages/DLCore --disable-automatic-resolution
       - name: Build app and run unit tests without live relay or UI tests
         env:
           DLCHAT_SIM_DEVICE: iPhone 16 Pro
-        run: sh scripts/test-app.sh -only-testing:DLChatTests -disableAutomaticPackageResolution
+        # DLCore treats warnings as errors, incompatible with Xcode suppressing package warnings.
+        run: >-
+          sh scripts/test-app.sh -only-testing:DLChatTests
+          -disableAutomaticPackageResolution SWIFT_SUPPRESS_WARNINGS=NO
