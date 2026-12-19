@@ -33,15 +33,13 @@ struct StaysAtNewest<ID: Hashable>: ViewModifier {
             }
             // The visible area got shorter: the keyboard is coming up or the message box grew a line.
             // Only on shrinking, so dragging the keyboard down to close it is never fought mid-drag.
-            .onGeometryChange(for: CGFloat.self, of: { $0.size.height }, action: heightChanged)
+            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { now in
+                let shrank = height > 0 && now < height - 1
+                height = now
+                if shrank { toBottom(animated: true) }
+            }
             .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardDidShowNotification)) { _ in toBottom(animated: true) }
             .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardDidHideNotification)) { _ in toBottom(animated: true) }
-    }
-
-    private func heightChanged(_ now: CGFloat) {
-        let shrank = height > 0 && now < height - 1
-        height = now
-        if shrank { toBottom(animated: true) }
     }
 
     private struct Place: Equatable { let conversation: AnyHashable?, newest: ID? }

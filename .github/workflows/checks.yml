@@ -18,7 +18,7 @@ jobs:
         run: swift test --package-path Packages/DLCore --disable-automatic-resolution
 
   app:
-    runs-on: macos-26
+    runs-on: xcode-27
     timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
@@ -28,7 +28,7 @@ jobs:
         run: sh scripts/fetch-tor.sh
       - name: Build app and run unit tests without live relay or UI tests
         env:
-          DLCHAT_SIM_DEVICE: iPhone 16 Pro
+          DLCHAT_SIM_DEVICE: iPhone 18 Pro
         # DLCore treats warnings as errors, incompatible with Xcode suppressing package warnings.
         run: >-
           sh scripts/test-app.sh -only-testing:DLChatTests
